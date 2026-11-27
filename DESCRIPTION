@@ -1,0 +1,26 @@
+Package: word2html
+Title: Exact Native DOCX and RTF to HTML Converter and Shiny Viewer
+Version: 0.1.0
+Authors@R: person("word2html", "Author", role = c("aut", "cre"), email = "author@example.com")
+URL: https://github.com/mrppdex/word2html
+BugReports: https://github.com/mrppdex/word2html/issues
+Description: Pure base-R native OOXML (.docx) and RTF 1.9 (.rtf) parsers and
+    high-fidelity HTML/CSS renderers engineered to replicate Microsoft Word layout,
+    typography, tables, borders, numbering, headers/footers, and embedded media
+    without pandoc or third-party document-conversion packages. Includes a modern
+    htmlwidgets/Shiny document browser widget with multi-document tabs, split view,
+    search, zoom, and outline navigation.
+License: MIT
+Encoding: UTF-8
+Imports:
+    utils,
+    tools,
+    grDevices
+Suggests:
+    shiny,
+    bslib,
+    htmlwidgets,
+    htmltools,
+    jsonlite,
+    testthat
+RoxygenNote: 7.3.2

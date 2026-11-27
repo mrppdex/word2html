@@ -1,0 +1,12 @@
+.DS_Store
+.vscode/
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+*.Rcheck/
+*.tar.gz
+output/
+tests/ground_truth/
+__pycache__/
+*.pyc
