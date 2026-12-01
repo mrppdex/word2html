@@ -294,9 +294,21 @@ blend_colors <- function(fg_hex, bg_hex, fg_ratio) {
   sprintf("#%02X%02X%02X", as.integer(r), as.integer(g), as.integer(b))
 }
 
+#' Check whether a font name (or RTF \fmodern/\fprq1 flag) represents a monospace font
+#' @noRd
+is_monospace_font <- function(font_name, is_mono = FALSE) {
+  if (isTRUE(is_mono)) return(TRUE)
+  if (is.null(font_name) || !nzchar(trimws(font_name))) return(FALSE)
+  low <- tolower(trimws(font_name))
+  grepl(
+    "mono|courier|consola|code|menlo|monaco|lucida console|fixedsys|terminal|letter gothic|lineprinter|prestige|cumberland|andale|inconsolata|ocr-|sasfont",
+    low
+  )
+}
+
 #' Build metric-compatible CSS font-family stack preserving exact Word font first
 #' @noRd
-word_font_stack <- function(font_name) {
+word_font_stack <- function(font_name, is_mono = FALSE) {
   if (is.null(font_name) || !nzchar(trimws(font_name))) return(NULL)
   f <- trimws(font_name)
   q <- paste0("'", gsub("'", "\\\\'", f), "'")
@@ -318,8 +330,11 @@ word_font_stack <- function(font_name) {
     "tahoma"          = "'Geneva', 'Verdana', sans-serif",
     "trebuchet ms"    = "'Gill Sans', 'Helvetica', sans-serif",
     "segoe ui"        = "'CalibriMetricFallback', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif",
+    "courier"         = "'Courier New', 'Liberation Mono', monospace",
     "courier new"     = "'Liberation Mono', 'Courier', monospace",
     "consolas"        = "'ConsolasMetricFallback', 'SF Mono', 'Menlo', 'Monaco', 'Courier New', monospace",
+    "lucida console"  = "'Courier New', 'Liberation Mono', monospace",
+    "sas monospace"   = "'Courier New', 'Liberation Mono', 'Courier', monospace",
     "helvetica"       = "'Arial', sans-serif",
     "helvetica neue"  = "'Helvetica', 'Arial', sans-serif",
     "symbol"          = "'Apple Symbols', 'Segoe UI Symbol', serif",
@@ -327,8 +342,8 @@ word_font_stack <- function(font_name) {
     NULL
   )
   if (is.null(fallback)) {
-    if (grepl("mono|courier|consola|code|menlo", low)) {
-      fallback <- "'Courier New', monospace"
+    if (is_monospace_font(f, is_mono = is_mono)) {
+      fallback <- "'Courier New', 'Liberation Mono', 'Courier', monospace"
     } else if (grepl("serif|times|cambria|georgia|garamond|palatino|baskerville", low)) {
       fallback <- "'Times New Roman', serif"
     } else {
@@ -409,6 +424,9 @@ word_font_face_css <- function(fonts_used = character(0L), font_url_prefix = NUL
       list(file = "Consolab.ttf", weight = "700", style = "normal"),
       list(file = "Consolai.ttf", weight = "400", style = "italic"),
       list(file = "Consolaz.ttf", weight = "700", style = "italic")
+    ),
+    "lucida console" = list(
+      list(file = "Lucida Console.ttf", weight = "400", style = "normal")
     ),
     "candara" = list(
       list(file = "Candara.ttf",  weight = "400", style = "normal"),
@@ -1179,6 +1197,22 @@ word2html_tab_layout_script <- function() {
             else if (nextTab) rng.setEndBefore(nextTab);
             else rng.setEndAfter(p.lastChild);
             segW = rng.getBoundingClientRect().width / pxPerPt;
+            if (stop.align === 'decimal') {
+              var walker = document.createTreeWalker(rng.commonAncestorContainer, NodeFilter.SHOW_TEXT, null, false);
+              var tn;
+              while ((tn = walker.nextNode())) {
+                if (!rng.intersectsNode(tn)) continue;
+                var val = tn.nodeValue || '';
+                var dotIdx = val.indexOf('.');
+                if (dotIdx !== -1) {
+                  var decRng = document.createRange();
+                  decRng.setStartAfter(tb);
+                  decRng.setEnd(tn, dotIdx);
+                  segW = decRng.getBoundingClientRect().width / pxPerPt;
+                  break;
+                }
+              }
+            }
           } catch (e) { segW = 0; }
           if (stop.align === 'right' || stop.align === 'decimal') wPt = stop.pos - xPt - segW - 0.5;
           else if (stop.align === 'center') wPt = stop.pos - xPt - segW / 2;

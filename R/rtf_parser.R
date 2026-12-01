@@ -108,7 +108,8 @@ rtf_tokenize <- function(rtf_str) {
     "\\\\[a-zA-Z]+(?:-?[0-9]+)?[ ]?|",  # control word + optional numeric param + optional delimiter space
     "\\\\[^a-zA-Z]|",                   # control symbol (\\, \{, \}, \~, \_, \-, \*, \<LF>, etc.)
     "[{}]|",                            # group braces
-    "[^\\\\{}\n\r]+|",                  # plain text chunk
+    "\t|",                              # literal ASCII TAB (RTF 1.9 treats 0x09 as \tab)
+    "[^\\\\{}\n\r\t]+|",                # plain text chunk
     "[\n\r]+"                           # bare newlines (ignored)
   )
   m <- gregexpr(pat, rtf_str, perl = TRUE)
@@ -123,6 +124,7 @@ rtf_classify_token <- function(tok) {
   c1 <- substr(tok, 1L, 1L)
   if (c1 == "{") return(list(type = "open"))
   if (c1 == "}") return(list(type = "close"))
+  if (c1 == "\t") return(list(type = "ctrl", word = "tab", param = NULL, has_param = FALSE))
   if (c1 == "\n" || c1 == "\r") return(list(type = "noop"))
   if (c1 != "\\") return(list(type = "text", text = tok))
 
@@ -324,34 +326,55 @@ rtf_group_plain_text <- function(grp, codepage = 1252L, depth = 0L) {
 #' @noRd
 rtf_parse_fonttbl <- function(grp, codepage = 1252L) {
   fonts <- list()
+  mono_flags <- list()
   if (is.null(grp) || !identical(grp$type, "group")) return(fonts)
 
   parse_font_entry <- function(children) {
     fid <- NULL
     name_parts <- character(0L)
+    falt_parts <- character(0L)
+    is_mono <- FALSE
     for (ch in children) {
-      if (identical(ch$type, "ctrl") && ch$word == "f" && isTRUE(ch$has_param)) {
-        fid <- as.character(ch$param)
+      if (identical(ch$type, "ctrl")) {
+        if (ch$word == "f" && isTRUE(ch$has_param)) {
+          fid <- as.character(ch$param)
+        } else if (ch$word == "fmodern") {
+          is_mono <- TRUE
+        } else if (ch$word == "fprq" && isTRUE(ch$has_param) && identical(as.integer(ch$param), 1L)) {
+          is_mono <- TRUE
+        }
       } else if (identical(ch$type, "text")) {
         name_parts <- c(name_parts, ch$text)
       } else if (identical(ch$type, "group")) {
-        # Skip \*\falt or \*\panose inside font entry
-        if (!isTRUE(ch$ignorable) && !(ch$dest %in% c("falt", "panose", "fname"))) {
+        # Skip \*\falt or \*\panose inside font entry, but inspect \*\falt for monospace hint
+        if (identical(ch$dest, "falt")) {
+          falt_parts <- c(falt_parts, rtf_group_plain_text(ch, codepage))
+        } else if (!isTRUE(ch$ignorable) && !(ch$dest %in% c("panose", "fname"))) {
           name_parts <- c(name_parts, rtf_group_plain_text(ch, codepage))
         }
       }
     }
     if (!is.null(fid)) {
       nm <- trimws(sub(";.*$", "", paste0(name_parts, collapse = "")))
-      if (nzchar(nm)) fonts[[fid]] <<- nm
+      falt_nm <- trimws(sub(";.*$", "", paste0(falt_parts, collapse = "")))
+      if (nzchar(nm)) {
+        fonts[[fid]] <<- nm
+        mono_flags[[fid]] <<- is_mono || is_monospace_font(nm) || is_monospace_font(falt_nm)
+      }
     }
   }
 
-  # Subgroups {\f0 ...;} or flat \f0 ...;\f1 ...;
-  has_subgroups <- any(vapply(grp$children, function(x) identical(x$type, "group"), logical(1L)))
+  # Subgroups {\f0 ...;} vs flat \f0 ...;\f1 ...; (flat entries may still contain {\*\panose ...} or {\*\falt ...})
+  is_font_entry_group <- function(g) {
+    if (!identical(g$type, "group") || isTRUE(g$ignorable)) return(FALSE)
+    any(vapply(g$children, function(sc) {
+      identical(sc$type, "ctrl") && sc$word == "f" && isTRUE(sc$has_param)
+    }, logical(1L)))
+  }
+  has_subgroups <- any(vapply(grp$children, is_font_entry_group, logical(1L)))
   if (has_subgroups) {
     for (ch in grp$children) {
-      if (identical(ch$type, "group")) parse_font_entry(ch$children)
+      if (is_font_entry_group(ch)) parse_font_entry(ch$children)
     }
   } else {
     cur <- list()
@@ -365,6 +388,7 @@ rtf_parse_fonttbl <- function(grp, codepage = 1252L) {
     }
     if (length(cur) > 0L) parse_font_entry(cur)
   }
+  attr(fonts, "mono") <- mono_flags
   fonts
 }
 
@@ -455,6 +479,9 @@ rtf_parse_stylesheet <- function(grp, codepage = 1252L) {
         } else if (w == "highlight" && hp) { raw_cpr$highlight <- p
         } else if (w == "chcbpat" && hp)  { raw_cpr$chcbpat <- p
         } else if (w == "expndtw" && hp)  { raw_cpr$expndtw <- p
+        } else if (w == "expnd" && hp)    { raw_cpr$expnd <- p
+        } else if (w == "charscalex" && hp) { raw_cpr$charscalex <- p
+        } else if (w == "v")              { raw_cpr$vanish <- !(hp && p == 0L)
         } else if (w == "rtlch")          { raw_cpr$rtl <- TRUE
         } else if (w == "ltrch")          { raw_cpr$rtl <- FALSE
         # Paragraph formatting defaults
@@ -466,6 +493,7 @@ rtf_parse_stylesheet <- function(grp, codepage = 1252L) {
         } else if (w == "sa" && hp)       { raw_ppr$space_after_pt  <- p / 20
         } else if (w == "sl" && hp)       { raw_ppr$line_val <- p
         } else if (w == "slmult" && hp)   { raw_ppr$line_mult <- p
+        } else if (w == "contextualspace") { raw_ppr$contextual_spacing <- TRUE
         } else if (w == "li" && hp)       { raw_ppr$indent_left_pt  <- p / 20
         } else if (w == "ri" && hp)       { raw_ppr$indent_right_pt <- p / 20
         } else if (w == "fi" && hp)       { raw_ppr$indent_first_pt <- p / 20
@@ -483,6 +511,10 @@ rtf_parse_stylesheet <- function(grp, codepage = 1252L) {
 
     # Skip character/section/table style entries (\*\csN, \*\tsN, \*\dsN) so they never clobber \s0
     if (is_non_para && !has_para_id) next
+    # If style sets \sl without explicit \slmult, RTF 1.9 defaults \slmult to 0 (twips)
+    if (!is.null(raw_ppr$line_val) && is.null(raw_ppr$line_mult)) {
+      raw_ppr$line_mult <- 0L
+    }
 
     nm <- trimws(sub(";.*$", "", paste0(nm_parts, collapse = "")))
     raw_styles[[sid]] <- list(
@@ -838,27 +870,29 @@ rtf_parse_shape <- function(grp, ctx, cs, eval_depth = 0L) {
 #' @noRd
 rtf_default_char_state <- function(deff = "0") {
   list(
-    f         = as.character(deff),
-    fs        = 22L,       # half-points (11pt default)
-    b         = FALSE,
-    i         = FALSE,
-    ul        = "none",    # none, single, double, dotted, dash, wave
-    strike    = FALSE,
-    striked   = FALSE,
-    vertAlign = NULL,      # superscript, subscript
-    caps      = FALSE,
-    scaps     = FALSE,
-    cf        = NULL,      # color index
-    cb        = NULL,
-    highlight = NULL,
-    chcbpat   = NULL,
-    expndtw   = 0,
-    up_pt     = 0,
-    vanish    = FALSE,
-    rtl       = FALSE,
-    deleted   = FALSE,
-    uc        = 1L,
-    explicit  = character(0L)
+    f          = as.character(deff),
+    fs         = 22L,       # half-points (11pt default)
+    b          = FALSE,
+    i          = FALSE,
+    ul         = "none",    # none, single, double, dotted, dash, wave
+    strike     = FALSE,
+    striked    = FALSE,
+    vertAlign  = NULL,      # superscript, subscript
+    caps       = FALSE,
+    scaps      = FALSE,
+    cf         = NULL,      # color index
+    cb         = NULL,
+    highlight  = NULL,
+    chcbpat    = NULL,
+    expndtw    = 0,
+    expnd      = 0,
+    charscalex = 100,
+    up_pt      = 0,
+    vanish     = FALSE,
+    rtl        = FALSE,
+    deleted    = FALSE,
+    uc         = 1L,
+    explicit   = character(0L)
   )
 }
 
@@ -866,30 +900,32 @@ rtf_default_char_state <- function(deff = "0") {
 #' @noRd
 rtf_default_para_state <- function() {
   list(
-    align            = "left",
-    indent_left_pt   = 0,
-    indent_right_pt  = 0,
-    indent_first_pt  = 0,
-    space_before_pt  = 0,
-    space_after_pt   = 0,
-    line_val         = NULL,
-    line_mult        = 1L,
-    intbl            = FALSE,
-    itap             = 0L,
-    style_id         = NULL,
-    outline_lvl      = NULL,
-    ls               = NULL,
-    ilvl             = 0L,
-    keep_next        = FALSE,
-    keep_lines       = FALSE,
-    page_break_before = FALSE,
-    rtl              = FALSE,
-    bg               = NULL,
-    borders          = list(),
-    active_bdr_side  = NULL,
-    tabs             = list(),
-    pending_tab_align = "left",
-    pending_tab_leader = "none"
+    align               = "left",
+    indent_left_pt      = 0,
+    indent_right_pt     = 0,
+    indent_first_pt     = 0,
+    space_before_pt     = 0,
+    space_after_pt      = 0,
+    space_after_from_s0 = FALSE,
+    contextual_spacing  = FALSE,
+    line_val            = NULL,
+    line_mult           = 0L,  # RTF 1.9 spec: omitted \slmult defaults to 0 (twips)
+    intbl               = FALSE,
+    itap                = 0L,
+    style_id            = NULL,
+    outline_lvl         = NULL,
+    ls                  = NULL,
+    ilvl                = 0L,
+    keep_next           = FALSE,
+    keep_lines          = FALSE,
+    page_break_before   = FALSE,
+    rtl                 = FALSE,
+    bg                  = NULL,
+    borders             = list(),
+    active_bdr_side     = NULL,
+    tabs                = list(),
+    pending_tab_align   = "left",
+    pending_tab_leader  = "none"
   )
 }
 
@@ -905,7 +941,8 @@ rtf_default_row_def <- function() {
     cant_split    = FALSE,
     borders       = list(),
     active_bdr    = NULL,
-    pad           = list(top = 0, right = 5.4, bottom = 0, left = 5.4),
+    pad           = list(top = NULL, right = NULL, bottom = NULL, left = NULL),
+    pad_unit      = list(),
     cells         = list(), # list of cell defs finalized at each \cellx
     cur_cell      = list(
       borders   = list(),
@@ -915,6 +952,7 @@ rtf_default_row_def <- function() {
       fg        = NULL,
       vAlign    = "top",
       pad       = list(),
+      pad_unit  = list(),
       mgf       = FALSE,
       mrg       = FALSE,
       vmgf      = FALSE,
@@ -936,13 +974,25 @@ rtf_border_css <- function(bdr, colortbl) {
 #' Convert RTF character state to resolved rPr list (same schema as DOCX)
 #' @noRd
 rtf_char_to_rpr <- function(cs, ctx) {
-  font_nm <- ctx$fonttbl[[as.character(cs$f)]] %||% ctx$fonttbl[[ctx$deff]] %||% "Calibri"
+  f_key <- as.character(cs$f)
+  fid <- if (!is.null(ctx$fonttbl[[f_key]])) f_key else ctx$deff
+  font_nm <- ctx$fonttbl[[fid]] %||% ctx$fonttbl[[ctx$deff]] %||% "Calibri"
+  is_mono <- is_monospace_font(font_nm, isTRUE(ctx$fonttbl_mono[[fid]]))
   col_hex <- if (!is.null(cs$cf)) ctx$colortbl[[as.character(cs$cf)]] else "#000000"
   hl_hex  <- if (!is.null(cs$highlight) && cs$highlight > 0L) ctx$colortbl[[as.character(cs$highlight)]] else NULL
   bg_hex  <- if (!is.null(cs$chcbpat) && cs$chcbpat > 0L) ctx$colortbl[[as.character(cs$chcbpat)]] else if (!is.null(cs$cb) && cs$cb > 0L) ctx$colortbl[[as.character(cs$cb)]] else NULL
+  ls_pt <- if (!is.null(cs$expndtw) && cs$expndtw != 0) {
+    cs$expndtw / 20
+  } else if (!is.null(cs$expnd) && cs$expnd != 0) {
+    cs$expnd / 4
+  } else {
+    NULL
+  }
+  cscale <- if (!is.null(cs$charscalex) && cs$charscalex > 0 && cs$charscalex != 100) cs$charscalex else NULL
 
   list(
     font              = font_nm,
+    is_mono           = is_mono,
     size_pt           = (cs$fs %||% 22L) / 2,
     bold              = isTRUE(cs$b),
     italic            = isTRUE(cs$i),
@@ -955,7 +1005,8 @@ rtf_char_to_rpr <- function(cs, ctx) {
     color             = col_hex %||% "#000000",
     highlight         = hl_hex,
     bg                = bg_hex,
-    letter_spacing_pt = if (!is.null(cs$expndtw) && cs$expndtw != 0) cs$expndtw / 20 else NULL,
+    letter_spacing_pt = ls_pt,
+    char_scale_pct    = cscale,
     position_pt       = if (!is.null(cs$up_pt) && cs$up_pt != 0) cs$up_pt else NULL,
     vanish            = isTRUE(cs$vanish),
     rtl               = isTRUE(cs$rtl)
@@ -995,7 +1046,8 @@ rtf_next_list_marker <- function(ctx, ls_id, ilvl) {
 
 #' Render a parsed RTF paragraph object into HTML + AST
 #' @noRd
-rtf_render_paragraph_obj <- function(pobj, ctx, in_table = FALSE, page_num = 1L, total_pages = 1L) {
+rtf_render_paragraph_obj <- function(pobj, ctx, in_table = FALSE, page_num = 1L, total_pages = 1L,
+                                     suppress_before = FALSE, suppress_after = FALSE) {
   ps <- pobj$pstate
   runs <- pobj$runs
 
@@ -1014,20 +1066,27 @@ rtf_render_paragraph_obj <- function(pobj, ctx, in_table = FALSE, page_num = 1L,
     }
   }
 
-  # Resolve line spacing
+  # Resolve line spacing (RTF 1.9: \slN without \slmult1 is twips; \slN < 0 is exact)
   line_val  <- NULL
   line_rule <- "auto"
   if (!is.null(ps$line_val) && ps$line_val != 0) {
-    if (identical(ps$line_mult, 1L)) {
-      line_val  <- abs(ps$line_val)
-      line_rule <- "auto"
-    } else if (ps$line_val < 0) {
+    if (ps$line_val < 0) {
       line_val  <- abs(ps$line_val)
       line_rule <- "exact"
+    } else if (identical(ps$line_mult, 1L)) {
+      line_val  <- ps$line_val
+      line_rule <- "auto"
     } else {
       line_val  <- ps$line_val
       line_rule <- "atleast"
     }
+  }
+
+  eff_sb <- if (isTRUE(suppress_before)) 0 else (ps$space_before_pt %||% 0)
+  eff_sa <- if ((isTRUE(in_table) && isTRUE(ps$space_after_from_s0)) || isTRUE(suppress_after)) {
+    0
+  } else {
+    ps$space_after_pt %||% 0
   }
 
   eff_ppr <- list(
@@ -1035,8 +1094,8 @@ rtf_render_paragraph_obj <- function(pobj, ctx, in_table = FALSE, page_num = 1L,
     indent_left_pt  = ps$indent_left_pt,
     indent_right_pt = ps$indent_right_pt,
     indent_first_pt = ps$indent_first_pt,
-    space_before_pt = ps$space_before_pt,
-    space_after_pt  = ps$space_after_pt,
+    space_before_pt = eff_sb,
+    space_after_pt  = eff_sa,
     line_val        = line_val,
     line_rule       = line_rule,
     bg              = if (!is.null(ps$bg) && ps$bg > 0L) ctx$colortbl[[as.character(ps$bg)]] else NULL,
@@ -1075,11 +1134,56 @@ rtf_render_paragraph_obj <- function(pobj, ctx, in_table = FALSE, page_num = 1L,
     }
   }
 
+  # Pre-clean runs for monospace / trailing \line edge cases:
+  # 1) Strip trailing unstyled whitespace-only text run right after a trailing <br /> (\line)
+  if (length(runs) >= 2L) {
+    last_rn <- runs[[length(runs)]]
+    prev_rn <- runs[[length(runs) - 1L]]
+    if (identical(last_rn$kind, "text") && identical(prev_rn$kind, "br")) {
+      lr <- last_rn$rpr
+      has_box_dec <- !is.null(lr$underline) || isTRUE(lr$strike) || isTRUE(lr$dstrike) ||
+                     !is.null(lr$highlight) || !is.null(lr$bg) || !is.null(lr$border)
+      if (!has_box_dec && grepl("^[ \u00A0]+$", last_rn$text %||% "")) {
+        runs <- runs[-length(runs)]
+      }
+    }
+  }
+  # 2) For left-aligned or justified non-empty monospace paragraphs, strip trailing unstyled spaces/\u00A0
+  #    so 132-char padded lines never wrap invisible trailing spaces onto a blank line below.
+  if (identical(eff_ppr$align, "left") || identical(eff_ppr$align, "justify")) {
+    if (length(runs) > 0L) {
+    vis_runs <- Filter(function(rn) {
+      identical(rn$kind, "text") && !isTRUE(rn$rpr$vanish) && nzchar(rn$text %||% "")
+    }, runs)
+    if (length(vis_runs) > 0L) {
+      all_vis_text <- paste0(vapply(vis_runs, function(x) x$text %||% "", character(1L)), collapse = "")
+      if (nzchar(gsub("[ \u00A0]", "", all_vis_text))) {
+        for (ri in rev(seq_along(runs))) {
+          rn <- runs[[ri]]
+          if (!identical(rn$kind, "text")) {
+            if (identical(rn$kind, "br")) next else break
+          }
+          if (isTRUE(rn$rpr$vanish)) next
+          rr <- rn$rpr
+          if (!is_monospace_font(rr$font, isTRUE(rr$is_mono))) break
+          has_box_dec <- !is.null(rr$underline) || isTRUE(rr$strike) || isTRUE(rr$dstrike) ||
+                         !is.null(rr$highlight) || !is.null(rr$bg) || !is.null(rr$border)
+          if (has_box_dec) break
+          trimmed <- sub("[ \u00A0]+$", "", rn$text %||% "")
+          runs[[ri]]$text <- trimmed
+          if (nzchar(trimmed)) break
+        }
+      }
+    }
+    }
+  }
+
   # Render runs
   run_htmls <- character(0L)
   run_texts <- character(0L)
   run_asts  <- list()
   first_rpr <- NULL
+  min_run_size_pt <- NULL
   cursor_pt <- (eff_ppr$indent_left_pt %||% 0) + (if (is_list) 0 else (eff_ppr$indent_first_pt %||% 0))
   has_tabs  <- FALSE
 
@@ -1092,6 +1196,7 @@ rtf_render_paragraph_obj <- function(pobj, ctx, in_table = FALSE, page_num = 1L,
     if (identical(rn$kind, "field_page")) {
       rpr <- rn$rpr
       if (is.null(first_rpr)) first_rpr <- rpr
+      if (!is.null(rpr$size_pt)) min_run_size_pt <- min(min_run_size_pt %||% rpr$size_pt, rpr$size_pt)
       val <- as.character(page_num)
       run_htmls <- c(run_htmls, paste0("<span class=\"word2html-run\" style=\"", docx_rpr_to_css(rpr, ctx), "\">", val, "</span>"))
       run_texts <- c(run_texts, val)
@@ -1100,6 +1205,7 @@ rtf_render_paragraph_obj <- function(pobj, ctx, in_table = FALSE, page_num = 1L,
     if (identical(rn$kind, "field_numpages")) {
       rpr <- rn$rpr
       if (is.null(first_rpr)) first_rpr <- rpr
+      if (!is.null(rpr$size_pt)) min_run_size_pt <- min(min_run_size_pt %||% rpr$size_pt, rpr$size_pt)
       val <- as.character(total_pages)
       run_htmls <- c(run_htmls, paste0("<span class=\"word2html-run\" style=\"", docx_rpr_to_css(rpr, ctx), "\">", val, "</span>"))
       run_texts <- c(run_texts, val)
@@ -1144,9 +1250,15 @@ rtf_render_paragraph_obj <- function(pobj, ctx, in_table = FALSE, page_num = 1L,
     }
     # Normal text run
     rpr <- rn$rpr
-    if (is.null(first_rpr)) first_rpr <- rpr
     txt <- rn$text
     if (!nzchar(txt)) next
+    if (isTRUE(rpr$vanish)) {
+      css_s <- docx_rpr_to_css(rpr, ctx)
+      run_htmls <- c(run_htmls, paste0("<span class=\"word2html-run\" style=\"", css_s, "\">", html_escape(txt), "</span>"))
+      next
+    }
+    if (is.null(first_rpr)) first_rpr <- rpr
+    if (!is.null(rpr$size_pt)) min_run_size_pt <- min(min_run_size_pt %||% rpr$size_pt, rpr$size_pt)
     cursor_pt <- cursor_pt + estimate_text_width_pt(txt, size_pt = rpr$size_pt %||% 11, font = rpr$font, bold = isTRUE(rpr$bold))
     if (!is.null(rpr$font) && grepl("symbol|wingdings", tolower(rpr$font))) {
       txt <- map_symbol_char(txt, rpr$font)
@@ -1170,7 +1282,7 @@ rtf_render_paragraph_obj <- function(pobj, ctx, in_table = FALSE, page_num = 1L,
 
   content_html <- paste0(marker_html, paste0(run_htmls, collapse = ""))
   plain_text   <- paste0(run_texts, collapse = "")
-  is_empty     <- !nzchar(content_html)
+  is_empty     <- !nzchar(plain_text) && length(run_htmls) == 0L && !nzchar(marker_html)
   base_rpr     <- first_rpr %||% pobj$default_rpr %||% rtf_char_to_rpr(rtf_default_char_state(ctx$deff), ctx)
   if (is_empty) {
     content_html <- paste0("<span class=\"word2html-run\" style=\"", docx_rpr_to_css(base_rpr, ctx), "\">&nbsp;</span>")
@@ -1200,19 +1312,30 @@ rtf_render_paragraph_obj <- function(pobj, ctx, in_table = FALSE, page_num = 1L,
     )
   }
 
-  # Apply Word's justification compression (-0.025em) on \qj paragraphs without tabs;
-  # never justify lines containing tab stops (matches DOCX AGENTS.md invariant).
+  # Apply Word's justification compression (-0.025em) on \qj paragraphs without tabs
+  # and never on monospace paragraphs; never justify lines containing tab stops.
+  para_is_mono <- is_monospace_font(base_rpr$font, isTRUE(base_rpr$is_mono))
+  strut_size_pt <- min_run_size_pt %||% base_rpr$size_pt
+  if (identical(eff_ppr$line_rule, "atleast") && !is.null(eff_ppr$line_val) && !is.null(strut_size_pt)) {
+    min_atleast_twips <- strut_size_pt * 1.15 * 20
+    if (eff_ppr$line_val < min_atleast_twips) {
+      eff_ppr$line_val <- min_atleast_twips
+    }
+  }
   render_ppr <- eff_ppr
   if (isTRUE(has_tabs) && identical(render_ppr$align, "justify")) {
     render_ppr$align <- if (isTRUE(ps$rtl)) "right" else "left"
   }
-  p_css <- docx_ppr_to_css(render_ppr, in_table = in_table)
-  if (identical(render_ppr$align, "justify") && !isTRUE(has_tabs) &&
-      !grepl("word-spacing:", p_css, fixed = TRUE)) {
-    p_css <- paste0(p_css, "; word-spacing: -0.025em")
+  p_css <- docx_ppr_to_css(render_ppr, in_table = in_table, is_mono = para_is_mono)
+  if (!is.null(base_rpr$font)) {
+    p_css <- paste0(p_css, "; font-family: ", word_font_stack(base_rpr$font, is_mono = para_is_mono))
   }
-  if (!is.null(base_rpr$font))    p_css <- paste0(p_css, "; font-family: ", word_font_stack(base_rpr$font))
-  if (!is.null(base_rpr$size_pt)) p_css <- paste0(p_css, "; font-size: ", fmt_pt(base_rpr$size_pt))
+  if (!is.null(strut_size_pt)) {
+    p_css <- paste0(p_css, "; font-size: ", fmt_pt(strut_size_pt))
+  }
+  if (para_is_mono) {
+    p_css <- paste0(p_css, "; font-kerning: none; font-variant-ligatures: none")
+  }
 
   cls <- paste(c(
     "word2html-p",
@@ -1353,14 +1476,23 @@ rtf_render_table_rows <- function(rows, ctx, page_num = 1L, total_pages = 1L) {
   # Collect unified column boundary grid from all rows' \cellx values (in pt)
   all_lefts <- vapply(rows, function(r) as.numeric(r$row_def$left_pt %||% 0), numeric(1L))
   min_left  <- min(all_lefts)
-  all_x <- c(min_left)
+  raw_x <- c(min_left)
+  for (lv in all_lefts) {
+    if (is.finite(lv) && abs(lv - min_left) > 1.5) raw_x <- c(raw_x, lv)
+  }
   for (r in seq_len(n_rows)) {
     for (cd in rows[[r]]$row_def$cells) {
-      if (!is.null(cd$cellx_pt) && is.finite(cd$cellx_pt)) all_x <- c(all_x, cd$cellx_pt)
+      if (!is.null(cd$cellx_pt) && is.finite(cd$cellx_pt)) raw_x <- c(raw_x, cd$cellx_pt)
     }
   }
-  # Deduplicate boundaries within 0.5pt tolerance
-  all_x <- sort(unique(round(all_x * 2) / 2))
+  # Cluster boundaries greedily within 1.5pt tolerance (30 twips) while preserving exact coordinates
+  raw_x <- sort(raw_x)
+  all_x <- numeric(0L)
+  for (xv in raw_x) {
+    if (length(all_x) == 0L || (xv - all_x[length(all_x)]) > 1.5) {
+      all_x <- c(all_x, xv)
+    }
+  }
   has_explicit_grid <- length(all_x) >= 2L
   if (!has_explicit_grid) {
     # Fallback when nested/malformed table omits \cellx definitions
@@ -1423,26 +1555,59 @@ rtf_render_table_rows <- function(rows, ctx, page_num = 1L, total_pages = 1L) {
   }
 
   # Resolve vertical merges (\clvmgf / \clvmrg)
+  # Also handles RTF writers (e.g. SAS/reporting tools) that omit \clvmgf on the first row
+  # and only emit \clvmrg on continuation rows, and propagates bottom border from last merged cell.
   active_vmerge <- vector("list", max_cols + 2L)
+  prev_row_cell <- vector("list", max_cols + 2L)
   for (r in seq_len(n_rows)) {
+    rd <- norm_rows[[r]]$row_def
+    row_is_hdr <- isTRUE(rd$is_header)
+    cur_row_map <- vector("list", max_cols + 2L)
     for (ci in seq_along(norm_rows[[r]]$cells)) {
       cell <- norm_rows[[r]]$cells[[ci]]
       if (isTRUE(cell$skip)) next
       c_idx <- cell$col_start
+      c_end <- min(max_cols, cell$col_end)
       if (is.na(c_idx) || c_idx < 1L || c_idx > length(active_vmerge)) next
       if (isTRUE(cell$def$vmgf)) {
-        active_vmerge[[c_idx]] <- list(row = r, cell_idx = ci)
+        for (cc in seq.int(c_idx, c_end)) {
+          active_vmerge[[cc]] <- NULL
+        }
+        owner <- list(row = r, cell_idx = ci, col_end = c_end, is_header = row_is_hdr)
+        active_vmerge[[c_idx]] <- owner
+        for (cc in seq.int(c_idx, c_end)) {
+          cur_row_map[[cc]] <- owner
+        }
       } else if (isTRUE(cell$def$vmrg)) {
         owner <- active_vmerge[[c_idx]]
-        if (!is.null(owner)) {
+        if (is.null(owner)) {
+          cand <- prev_row_cell[[c_idx]]
+          if (!is.null(cand) && identical(cand$is_header, row_is_hdr)) {
+            owner <- cand
+            active_vmerge[[c_idx]] <- owner
+          }
+        }
+        if (!is.null(owner) && identical(owner$is_header, row_is_hdr)) {
           norm_rows[[owner$row]]$cells[[owner$cell_idx]]$rowspan <-
             norm_rows[[owner$row]]$cells[[owner$cell_idx]]$rowspan + 1L
           norm_rows[[r]]$cells[[ci]]$skip <- TRUE
+          if (!is.null(cell$def$borders$bottom)) {
+            norm_rows[[owner$row]]$cells[[owner$cell_idx]]$def$borders$bottom <- cell$def$borders$bottom
+          }
+          for (cc in seq.int(c_idx, min(max_cols, owner$col_end))) {
+            cur_row_map[[cc]] <- owner
+          }
+        } else {
+          cur_row_map[[c_idx]] <- list(row = r, cell_idx = ci, col_end = c_end, is_header = row_is_hdr)
         }
       } else {
-        active_vmerge[[c_idx]] <- NULL
+        for (cc in seq.int(c_idx, c_end)) {
+          active_vmerge[[cc]] <- NULL
+          cur_row_map[[cc]] <- list(row = r, cell_idx = ci, col_end = c_end, is_header = row_is_hdr)
+        }
       }
     }
+    prev_row_cell <- cur_row_map
   }
 
   # Table CSS & <colgroup>
@@ -1533,11 +1698,23 @@ rtf_render_table_rows <- function(rows, ctx, page_num = 1L, total_pages = 1L) {
 
       td_props[["vertical-align"]] <- cd$vAlign %||% "top"
 
-      # Cell padding (\clpad* > \trpadd* > \trgaph)
-      pad_t <- cd$pad$top    %||% rd$pad$top    %||% 0
-      pad_r <- cd$pad$right  %||% rd$pad$right  %||% rd$gaph_pt %||% 5.4
-      pad_b <- cd$pad$bottom %||% rd$pad$bottom %||% 0
-      pad_l <- cd$pad$left   %||% rd$pad$left   %||% rd$gaph_pt %||% 5.4
+      # Cell padding (\clpad* > \trpadd* > \trgaph), honoring \clpadf*0 / \trpaddf*0 (unit=0 means null/omitted)
+      resolve_pad <- function(cd_val, cd_unit, rd_val, rd_unit, default_val) {
+        if (!is.null(cd_unit) && identical(as.integer(cd_unit), 0L)) {
+          # \clpadf*0 means cell padding is ignored/not set; fall through to row/default
+        } else if (!is.null(cd_val)) {
+          return(cd_val)
+        }
+        if (!is.null(rd_unit) && identical(as.integer(rd_unit), 0L)) {
+          return(default_val)
+        }
+        if (!is.null(rd_val)) return(rd_val)
+        default_val
+      }
+      pad_t <- resolve_pad(cd$pad$top,    cd$pad_unit$top,    rd$pad$top,    rd$pad_unit$top,    0)
+      pad_r <- resolve_pad(cd$pad$right,  cd$pad_unit$right,  rd$pad$right,  rd$pad_unit$right,  rd$gaph_pt %||% 5.4)
+      pad_b <- resolve_pad(cd$pad$bottom, cd$pad_unit$bottom, rd$pad$bottom, rd$pad_unit$bottom, 0)
+      pad_l <- resolve_pad(cd$pad$left,   cd$pad_unit$left,   rd$pad$left,   rd$pad_unit$left,   rd$gaph_pt %||% 5.4)
       td_props[["padding-top"]]    <- fmt_pt(pad_t)
       td_props[["padding-right"]]  <- fmt_pt(pad_r)
       td_props[["padding-bottom"]] <- fmt_pt(pad_b)
@@ -1546,7 +1723,9 @@ rtf_render_table_rows <- function(rows, ctx, page_num = 1L, total_pages = 1L) {
       cell_inner <- character(0L)
       cell_texts <- character(0L)
       cell_nested_tables <- list()
-      for (item in cell$paras) {
+      n_citems <- length(cell$paras)
+      for (ii in seq_len(n_citems)) {
+        item <- cell$paras[[ii]]
         if (is.list(item) && identical(item$kind, "table")) {
           ntr <- rtf_render_table_rows(item$rows, ctx, page_num = page_num, total_pages = total_pages)
           cell_inner <- c(cell_inner, ntr$html)
@@ -1563,7 +1742,33 @@ rtf_render_table_rows <- function(rows, ctx, page_num = 1L, total_pages = 1L) {
           if (nzchar(tb$ast$text %||% "")) cell_texts <- c(cell_texts, tb$ast$text)
         } else {
           cp <- if (is.list(item) && identical(item$kind, "para")) item$para else item
-          pr <- rtf_render_paragraph_obj(cp, ctx, in_table = TRUE, page_num = page_num, total_pages = total_pages)
+          ps_cur <- cp$pstate
+          sup_before <- FALSE
+          sup_after  <- FALSE
+          if (isTRUE(ps_cur$contextual_spacing) && !is.null(ps_cur$style_id)) {
+            if (ii > 1L) {
+              prev_it <- cell$paras[[ii - 1L]]
+              if (!is.list(prev_it) || !(prev_it$kind %in% c("table", "textbox"))) {
+                prev_cp <- if (is.list(prev_it) && identical(prev_it$kind, "para")) prev_it$para else prev_it
+                if (isTRUE(prev_cp$pstate$contextual_spacing) && identical(prev_cp$pstate$style_id, ps_cur$style_id)) {
+                  sup_before <- TRUE
+                }
+              }
+            }
+            if (ii < n_citems) {
+              next_it <- cell$paras[[ii + 1L]]
+              if (!is.list(next_it) || !(next_it$kind %in% c("table", "textbox"))) {
+                next_cp <- if (is.list(next_it) && identical(next_it$kind, "para")) next_it$para else next_it
+                if (isTRUE(next_cp$pstate$contextual_spacing) && identical(next_cp$pstate$style_id, ps_cur$style_id)) {
+                  sup_after <- TRUE
+                }
+              }
+            }
+          }
+          pr <- rtf_render_paragraph_obj(
+            cp, ctx, in_table = TRUE, page_num = page_num, total_pages = total_pages,
+            suppress_before = sup_before, suppress_after = sup_after
+          )
           cell_inner <- c(cell_inner, pr$html)
           cell_texts <- c(cell_texts, pr$ast$text)
         }
@@ -1643,7 +1848,10 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
     "revtbl", "rsidtbl", "generator", "xmlnstbl", "mmathPr", "latentstyles",
     "datastore", "themedata", "colorschememapping", "pgdsctbl", "pnseclvl",
     "bkmkstart", "bkmkend", "nonesttables", "xe", "tc", "rxe", "fldinst",
-    "header", "footer", "headerf", "footerf", "headerl", "headerr", "footerl", "footerr"
+    "header", "footer", "headerf", "footerf", "headerl", "headerr", "footerl", "footerr",
+    "ftnsep", "ftnsepc", "ftncn", "aftnsep", "aftnsepc", "aftncn",
+    "annotation", "atnid", "atnauthor", "atnref", "chatn",
+    "objdata", "objclass", "datafield"
   )
 
   new_tbl_frame <- function() {
@@ -1669,6 +1877,8 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
   state$pending_hi_surrogate  <- NULL
   state$pending_hi_cs         <- NULL
   state$just_emitted_block    <- FALSE
+  state$just_emitted_row      <- FALSE
+  state$just_emitted_pagebreak <- FALSE
 
   ensure_frame <- function(d) {
     d <- max(1L, as.integer(d))
@@ -1750,6 +1960,8 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
   append_text_run <- function(txt, cs) {
     if (isTRUE(cs$deleted) || !nzchar(txt)) return(invisible(NULL))
     state$just_emitted_block <- FALSE
+    state$just_emitted_row <- FALSE
+    state$just_emitted_pagebreak <- FALSE
     rpr <- rtf_char_to_rpr(effective_cs(cs), ctx)
     n_runs <- length(state$cur_runs)
     if (n_runs > 0L) {
@@ -1784,11 +1996,16 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
   # Helper: push current paragraph into cell (at active nesting depth) or body blocks
   flush_paragraph <- function(force = FALSE, cur_cs = NULL) {
     flush_pending_surrogate()
-    if (isTRUE(state$just_emitted_block) && length(state$cur_runs) == 0L && is.null(state$cur_list_marker)) {
+    if ((isTRUE(state$just_emitted_block) || isTRUE(state$just_emitted_row) || isTRUE(state$just_emitted_pagebreak)) &&
+        length(state$cur_runs) == 0L && is.null(state$cur_list_marker)) {
       state$just_emitted_block <- FALSE
+      state$just_emitted_row <- FALSE
+      state$just_emitted_pagebreak <- FALSE
       return(invisible(NULL))
     }
     state$just_emitted_block <- FALSE
+    state$just_emitted_row <- FALSE
+    state$just_emitted_pagebreak <- FALSE
 
     has_content <- length(state$cur_runs) > 0L || !is.null(state$cur_list_marker)
     if (!has_content && !force) return(invisible(NULL))
@@ -2089,6 +2306,14 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
         if (w == "margb"  && hp && p >= 0L) { ctx$page$margin_bottom_pt <- p / 20; next }
         if (w == "headery" && hp && p >= 0L) { ctx$page$header_pt <- p / 20; next }
         if (w == "footery" && hp && p >= 0L) { ctx$page$footer_pt <- p / 20; next }
+        if (w == "sectd") {
+          ctx$page$orientation <- "portrait"
+          ctx$page$cols <- 1L
+          ctx$page$col_space_pt <- 36
+          ctx$page$col_sep <- FALSE
+          ctx$page$title_pg <- FALSE
+          next
+        }
         if (w == "landscape" || w == "lndscpsxn") {
           ctx$page$orientation <- "landscape"
           if (ctx$page$width_pt < ctx$page$height_pt) {
@@ -2145,10 +2370,17 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
         if (w == "ldblquote")    { flush_pending_surrogate(); append_text_run("\u201C", cs); next }
         if (w == "rdblquote")    { flush_pending_surrogate(); append_text_run("\u201D", cs); next }
         if (w == "bullet")       { flush_pending_surrogate(); append_text_run("\u2022", cs); next }
+        if (w == "enspace")      { flush_pending_surrogate(); append_text_run("\u2002", cs); next }
+        if (w == "emspace")      { flush_pending_surrogate(); append_text_run("\u2003", cs); next }
+        if (w == "qmspace")      { flush_pending_surrogate(); append_text_run("\u2005", cs); next }
+        if (w == "zwj")          { flush_pending_surrogate(); append_text_run("\u200D", cs); next }
+        if (w == "zwnj")         { flush_pending_surrogate(); append_text_run("\u200C", cs); next }
         if (w == "tab") {
           flush_pending_surrogate()
           if (!isTRUE(cs$deleted)) {
             state$just_emitted_block <- FALSE
+            state$just_emitted_row <- FALSE
+            state$just_emitted_pagebreak <- FALSE
             state$cur_runs[[length(state$cur_runs) + 1L]] <- list(kind = "tab")
           }
           next
@@ -2157,6 +2389,8 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
           flush_pending_surrogate()
           if (!isTRUE(cs$deleted)) {
             state$just_emitted_block <- FALSE
+            state$just_emitted_row <- FALSE
+            state$just_emitted_pagebreak <- FALSE
             state$cur_runs[[length(state$cur_runs) + 1L]] <- list(kind = "br")
           }
           next
@@ -2172,7 +2406,11 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
           prev_shppict_rendered <- FALSE
           flush_paragraph(force = FALSE, cur_cs = cs)
           flush_tables_down_to(0L)
-          state$blocks[[length(state$blocks) + 1L]] <- list(kind = "pagebreak")
+          state$blocks[[length(state$blocks) + 1L]] <- list(
+            kind = "pagebreak",
+            page = ctx$page
+          )
+          state$just_emitted_pagebreak <- TRUE
           next
         }
 
@@ -2207,9 +2445,11 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
         if (w == "highlight" && hp) { cs$highlight <- p; cs$explicit <- unique(c(cs$explicit, "highlight")); next }
         if (w == "chcbpat" && hp)  { cs$chcbpat <- p; cs$explicit <- unique(c(cs$explicit, "chcbpat")); next }
         if (w == "expndtw" && hp)  { cs$expndtw <- p; cs$explicit <- unique(c(cs$explicit, "expndtw")); next }
+        if (w == "expnd" && hp)    { cs$expnd <- p; cs$explicit <- unique(c(cs$explicit, "expnd")); next }
+        if (w == "charscalex" && hp) { cs$charscalex <- p; cs$explicit <- unique(c(cs$explicit, "charscalex")); next }
         if (w == "up" && hp)       { cs$up_pt <- p / 2; next }
         if (w == "dn" && hp)       { cs$up_pt <- -(p / 2); next }
-        if (w == "v")              { cs$vanish <- !(hp && p == 0L); next }
+        if (w == "v")              { cs$vanish <- !(hp && p == 0L); cs$explicit <- unique(c(cs$explicit, "vanish")); next }
         if (w == "rtlch")          { cs$rtl <- TRUE; cs$explicit <- unique(c(cs$explicit, "rtl")); next }
         if (w == "ltrch")          { cs$rtl <- FALSE; cs$explicit <- unique(c(cs$explicit, "rtl")); next }
 
@@ -2230,9 +2470,10 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
         if (w == "ri" && hp) { state$pstate$indent_right_pt <- p / 20; mark_pstate("indent_right_pt"); next }
         if (w == "fi" && hp) { state$pstate$indent_first_pt <- p / 20; mark_pstate("indent_first_pt"); next }
         if (w == "sb" && hp) { state$pstate$space_before_pt <- p / 20; mark_pstate("space_before_pt"); next }
-        if (w == "sa" && hp) { state$pstate$space_after_pt  <- p / 20; mark_pstate("space_after_pt"); next }
+        if (w == "sa" && hp) { state$pstate$space_after_pt  <- p / 20; state$pstate$space_after_from_s0 <- FALSE; mark_pstate("space_after_pt"); next }
         if (w == "sl" && hp) { state$pstate$line_val <- p; mark_pstate("line_val"); next }
         if (w == "slmult" && hp) { state$pstate$line_mult <- p; mark_pstate("line_mult"); next }
+        if (w == "contextualspace") { state$pstate$contextual_spacing <- TRUE; mark_pstate("contextual_spacing"); next }
         if (w == "rtlpar") { state$pstate$rtl <- TRUE;  mark_pstate("rtl"); next }
         if (w == "ltrpar") { state$pstate$rtl <- FALSE; mark_pstate("rtl"); next }
         if (w == "s" && hp) {
@@ -2244,6 +2485,9 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
               for (nm in names(st$ppr)) {
                 if (!(nm %in% state$pstate_explicit)) {
                   state$pstate[[nm]] <- st$ppr[[nm]]
+                  if (identical(sid, "0") && identical(nm, "space_after_pt")) {
+                    state$pstate$space_after_from_s0 <- TRUE
+                  }
                 }
               }
             }
@@ -2328,6 +2572,10 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
         if (w == "trpaddb" && hp) { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$pad$bottom <- p / 20; next }
         if (w == "trpaddl" && hp) { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$pad$left   <- p / 20; next }
         if (w == "trpaddr" && hp) { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$pad$right  <- p / 20; next }
+        if (w == "trpaddft" && hp) { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$pad_unit$top    <- p; next }
+        if (w == "trpaddfb" && hp) { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$pad_unit$bottom <- p; next }
+        if (w == "trpaddfl" && hp) { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$pad_unit$left   <- p; next }
+        if (w == "trpaddfr" && hp) { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$pad_unit$right  <- p; next }
 
         # Row borders
         if (w %in% c("trbrdrt", "trbrdrb", "trbrdrl", "trbrdrr", "trbrdrh", "trbrdrv")) {
@@ -2359,6 +2607,10 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
         if (w == "clpadb" && hp)   { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad$bottom <- p / 20; next }
         if (w == "clpadl" && hp)   { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad$left   <- p / 20; next }
         if (w == "clpadr" && hp)   { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad$right  <- p / 20; next }
+        if (w == "clpadft" && hp)  { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad_unit$top    <- p; next }
+        if (w == "clpadfb" && hp)  { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad_unit$bottom <- p; next }
+        if (w == "clpadfl" && hp)  { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad_unit$left   <- p; next }
+        if (w == "clpadfr" && hp)  { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad_unit$right  <- p; next }
         if (w == "clmgf")          { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$mgf <- TRUE; next }
         if (w == "clmrg")          { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$mrg <- TRUE; next }
         if (w == "clvmgf")         { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$vmgf <- TRUE; next }
@@ -2373,7 +2625,8 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
           state$tbl_frames[[d_rd]]$row_def$cells[[n_cdefs + 1L]] <- cdef
           state$tbl_frames[[d_rd]]$row_def$cur_cell <- list(
             borders = list(), active_bdr = NULL, bg = NULL, shdng = NULL, fg = NULL,
-            vAlign = "top", pad = list(), mgf = FALSE, mrg = FALSE, vmgf = FALSE, vmrg = FALSE
+            vAlign = "top", pad = list(), pad_unit = list(),
+            mgf = FALSE, mrg = FALSE, vmgf = FALSE, vmrg = FALSE
           )
           next
         }
@@ -2425,7 +2678,11 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
           )
           fr$cur_row_cells <- list()
           fr$cur_cell_items <- list()
+          for (ci_r in seq_along(fr$row_def$cells)) {
+            fr$row_def$cells[[ci_r]]$vmgf <- FALSE
+          }
           state$tbl_frames[[nd]] <- fr
+          state$just_emitted_row <- TRUE
           next
         }
 
@@ -2463,7 +2720,11 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
           )
           fr$cur_row_cells <- list()
           fr$cur_cell_items <- list()
+          for (ci_r in seq_along(fr$row_def$cells)) {
+            fr$row_def$cells[[ci_r]]$vmgf <- FALSE
+          }
           state$tbl_frames[[1L]] <- fr
+          state$just_emitted_row <- TRUE
           next
         }
       }
@@ -2517,6 +2778,7 @@ rtf_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
   ctx$deff           <- "0"
   ctx$default_tab_pt <- 36
   ctx$fonttbl        <- list()
+  ctx$fonttbl_mono   <- list()
   ctx$colortbl       <- list()
   ctx$stylesheet     <- list()
   ctx$listtable      <- list()
@@ -2555,28 +2817,44 @@ rtf_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
       if (ch$word == "deff" && isTRUE(ch$has_param))    ctx$deff     <- as.character(ch$param)
     } else if (identical(ch$type, "group")) {
       d <- ch$dest
-      if (identical(d, "fonttbl"))           ctx$fonttbl       <- rtf_parse_fonttbl(ch, ctx$codepage)
+      if (identical(d, "fonttbl")) {
+        ctx$fonttbl      <- rtf_parse_fonttbl(ch, ctx$codepage)
+        ctx$fonttbl_mono <- attr(ctx$fonttbl, "mono") %||% list()
+      }
       if (identical(d, "colortbl"))          ctx$colortbl      <- rtf_parse_colortbl(ch)
       if (identical(d, "stylesheet"))        ctx$stylesheet    <- rtf_parse_stylesheet(ch, ctx$codepage)
       if (identical(d, "listtable"))         ctx$listtable     <- rtf_parse_listtable(ch, ctx$codepage)
       if (identical(d, "listoverridetable")) ctx$listoverrides <- rtf_parse_listoverrides(ch)
       if (identical(d, "info"))              ctx$info          <- rtf_parse_info(ch, ctx$codepage)
       if (identical(d, "header"))            hdr_groups[["default"]] <- ch
+      if (identical(d, "headerr"))           hdr_groups[["right"]]   <- ch
       if (identical(d, "headerf"))           hdr_groups[["first"]]   <- ch
       if (identical(d, "footer"))            ftr_groups[["default"]] <- ch
+      if (identical(d, "footerr"))           ftr_groups[["right"]]   <- ch
       if (identical(d, "footerf"))           ftr_groups[["first"]]   <- ch
     }
+  }
+  if (length(ctx$fonttbl) > 0L && !(ctx$deff %in% names(ctx$fonttbl))) {
+    ctx$deff <- names(ctx$fonttbl)[1L]
+  }
+  if (is.null(hdr_groups[["default"]]) && !is.null(hdr_groups[["right"]])) {
+    hdr_groups[["default"]] <- hdr_groups[["right"]]
+  }
+  if (is.null(ftr_groups[["default"]]) && !is.null(ftr_groups[["right"]])) {
+    ftr_groups[["default"]] <- ftr_groups[["right"]]
   }
 
   # Evaluate body stream into ordered blocks
   blocks <- rtf_eval_group_stream(root, ctx)
 
-  # Partition blocks into explicit pages on pagebreak
+  # Partition blocks into explicit pages on pagebreak (preserving per-page geometry)
   pages_blocks <- list()
+  pages_geom   <- list()
   cur <- list()
   for (blk in blocks) {
     if (identical(blk$kind, "pagebreak")) {
       pages_blocks[[length(pages_blocks) + 1L]] <- cur
+      pages_geom[[length(pages_geom) + 1L]]     <- blk$page %||% ctx$page
       cur <- list()
     } else {
       cur[[length(cur) + 1L]] <- blk
@@ -2584,6 +2862,7 @@ rtf_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
   }
   if (length(cur) > 0L || length(pages_blocks) == 0L) {
     pages_blocks[[length(pages_blocks) + 1L]] <- cur
+    pages_geom[[length(pages_geom) + 1L]]     <- ctx$page
   }
   total_pages <- length(pages_blocks)
 
@@ -2605,18 +2884,48 @@ rtf_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
   }
 
   # Render every page
-  sp <- ctx$page
+  normalize_page_geom <- function(pg) {
+    if (identical(pg$orientation, "landscape") && pg$width_pt < pg$height_pt) {
+      tmp <- pg$width_pt; pg$width_pt <- pg$height_pt; pg$height_pt <- tmp
+    }
+    pg
+  }
+  sp <- normalize_page_geom(pages_geom[[1L]] %||% ctx$page)
   page_htmls <- character(total_pages)
   ast_pages  <- vector("list", total_pages)
+  page_css_sizes <- character(0L)
 
   for (pi in seq_len(total_pages)) {
+    pg_sp <- normalize_page_geom(pages_geom[[pi]] %||% sp)
     pblks <- pages_blocks[[pi]]
     b_htmls <- character(0L)
     ast_blks <- list()
 
-    for (blk in pblks) {
+    n_pblks <- length(pblks)
+    for (bi in seq_len(n_pblks)) {
+      blk <- pblks[[bi]]
       if (identical(blk$kind, "para")) {
-        pr <- rtf_render_paragraph_obj(blk$para, ctx, in_table = FALSE, page_num = pi, total_pages = total_pages)
+        ps_cur <- blk$para$pstate
+        sup_before <- FALSE
+        sup_after  <- FALSE
+        if (isTRUE(ps_cur$contextual_spacing) && !is.null(ps_cur$style_id)) {
+          if (bi > 1L && identical(pblks[[bi - 1L]]$kind, "para")) {
+            ps_prev <- pblks[[bi - 1L]]$para$pstate
+            if (isTRUE(ps_prev$contextual_spacing) && identical(ps_prev$style_id, ps_cur$style_id)) {
+              sup_before <- TRUE
+            }
+          }
+          if (bi < n_pblks && identical(pblks[[bi + 1L]]$kind, "para")) {
+            ps_next <- pblks[[bi + 1L]]$para$pstate
+            if (isTRUE(ps_next$contextual_spacing) && identical(ps_next$style_id, ps_cur$style_id)) {
+              sup_after <- TRUE
+            }
+          }
+        }
+        pr <- rtf_render_paragraph_obj(
+          blk$para, ctx, in_table = FALSE, page_num = pi, total_pages = total_pages,
+          suppress_before = sup_before, suppress_after = sup_after
+        )
         b_htmls <- c(b_htmls, pr$html)
         ast_blks[[length(ast_blks) + 1L]] <- pr$ast
       } else if (identical(blk$kind, "table")) {
@@ -2651,49 +2960,49 @@ rtf_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
       fn_html <- paste0("<div class=\"word2html-footnotes\">", paste0(fn_items, collapse = ""), "</div>")
     }
 
-    hdr_grp <- if (isTRUE(sp$title_pg) && pi == 1L && !is.null(hdr_groups[["first"]])) hdr_groups[["first"]] else hdr_groups[["default"]]
-    ftr_grp <- if (isTRUE(sp$title_pg) && pi == 1L && !is.null(ftr_groups[["first"]])) ftr_groups[["first"]] else ftr_groups[["default"]]
+    hdr_grp <- if (isTRUE(pg_sp$title_pg) && pi == 1L && !is.null(hdr_groups[["first"]])) hdr_groups[["first"]] else hdr_groups[["default"]]
+    ftr_grp <- if (isTRUE(pg_sp$title_pg) && pi == 1L && !is.null(ftr_groups[["first"]])) ftr_groups[["first"]] else ftr_groups[["default"]]
     hdr_html <- render_hf(hdr_grp, pi)
     ftr_html <- render_hf(ftr_grp, pi)
 
     page_props <- list(
-      width            = fmt_pt(sp$width_pt),
-      `min-height`     = fmt_pt(sp$height_pt),
-      `padding-top`    = fmt_pt(sp$margin_top_pt),
-      `padding-right`  = fmt_pt(sp$margin_right_pt),
-      `padding-bottom` = fmt_pt(sp$margin_bottom_pt),
-      `padding-left`   = fmt_pt(sp$margin_left_pt)
+      width            = fmt_pt(pg_sp$width_pt),
+      `min-height`     = fmt_pt(pg_sp$height_pt),
+      `padding-top`    = fmt_pt(pg_sp$margin_top_pt),
+      `padding-right`  = fmt_pt(pg_sp$margin_right_pt),
+      `padding-bottom` = fmt_pt(pg_sp$margin_bottom_pt),
+      `padding-left`   = fmt_pt(pg_sp$margin_left_pt)
     )
     body_props <- list()
-    if (sp$cols > 1L) {
-      body_props[["column-count"]] <- as.character(sp$cols)
-      body_props[["column-gap"]]   <- fmt_pt(sp$col_space_pt)
-      if (isTRUE(sp$col_sep)) body_props[["column-rule"]] <- "0.5pt solid #BFBFBF"
+    if (pg_sp$cols > 1L) {
+      body_props[["column-count"]] <- as.character(pg_sp$cols)
+      body_props[["column-gap"]]   <- fmt_pt(pg_sp$col_space_pt)
+      if (isTRUE(pg_sp$col_sep)) body_props[["column-rule"]] <- "0.5pt solid #BFBFBF"
     }
 
     hdr_div <- if (nzchar(hdr_html)) {
       paste0(
-        "<header class=\"word2html-page-header\" style=\"padding-top: ", fmt_pt(sp$header_pt),
-        "; padding-left: ", fmt_pt(sp$margin_left_pt),
-        "; padding-right: ", fmt_pt(sp$margin_right_pt), ";\">",
+        "<header class=\"word2html-page-header\" style=\"padding-top: ", fmt_pt(pg_sp$header_pt),
+        "; padding-left: ", fmt_pt(pg_sp$margin_left_pt),
+        "; padding-right: ", fmt_pt(pg_sp$margin_right_pt), ";\">",
         hdr_html, "</header>"
       )
     } else ""
 
     ftr_div <- if (nzchar(ftr_html)) {
       paste0(
-        "<footer class=\"word2html-page-footer\" style=\"padding-bottom: ", fmt_pt(sp$footer_pt),
-        "; padding-left: ", fmt_pt(sp$margin_left_pt),
-        "; padding-right: ", fmt_pt(sp$margin_right_pt), ";\">",
+        "<footer class=\"word2html-page-footer\" style=\"padding-bottom: ", fmt_pt(pg_sp$footer_pt),
+        "; padding-left: ", fmt_pt(pg_sp$margin_left_pt),
+        "; padding-right: ", fmt_pt(pg_sp$margin_right_pt), ";\">",
         ftr_html, "</footer>"
       )
     } else ""
 
     page_htmls[pi] <- paste0(
       "<section class=\"word2html-page word2html-clearfix\" data-page=\"", pi,
-      "\" data-section=\"1\" data-width-pt=\"", fmt_num(sp$width_pt, 2L),
-      "\" data-height-pt=\"", fmt_num(sp$height_pt, 2L),
-      "\" data-orientation=\"", sp$orientation,
+      "\" data-section=\"1\" data-width-pt=\"", fmt_num(pg_sp$width_pt, 2L),
+      "\" data-height-pt=\"", fmt_num(pg_sp$height_pt, 2L),
+      "\" data-orientation=\"", pg_sp$orientation,
       "\" style=\"", css_style_str(page_props), "\">",
       hdr_div,
       "<div class=\"word2html-page-body\" style=\"", css_style_str(body_props), "\">",
@@ -2707,9 +3016,9 @@ rtf_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
     ast_pages[[pi]] <- list(
       page        = pi,
       section     = 1L,
-      page_size   = list(width_pt = sp$width_pt, height_pt = sp$height_pt, orientation = sp$orientation),
-      margins_pt  = list(top = sp$margin_top_pt, right = sp$margin_right_pt,
-                         bottom = sp$margin_bottom_pt, left = sp$margin_left_pt),
+      page_size   = list(width_pt = pg_sp$width_pt, height_pt = pg_sp$height_pt, orientation = pg_sp$orientation),
+      margins_pt  = list(top = pg_sp$margin_top_pt, right = pg_sp$margin_right_pt,
+                         bottom = pg_sp$margin_bottom_pt, left = pg_sp$margin_left_pt),
       has_header  = nzchar(hdr_html),
       has_footer  = nzchar(ftr_html),
       blocks      = ast_blks

@@ -56,3 +56,135 @@ test_that("RTF clinical_memo matches exact Word RTF 1.9 ground-truth specificati
   expect_true(grepl("Intent-to-treat population", html, fixed = TRUE))
   expect_true(grepl("Protocol BIO-2026", html, fixed = TRUE))
 })
+
+test_that("RTF monospace space-aligned tables preserve exact spacing, line pitch, and landscape geometry", {
+  rtf <- paste0(
+    "{\\rtf1\\ansi\\deff0\n",
+    "{\\fonttbl\\f0\\fmodern\\fprq1{\\*\\panose 02070309020205020404}SAS Monospace;\\f1\\fmodern\\fprq1 Letter Gothic;\\f2\\fmodern\\fprq1 Lucida Console;}\n",
+    "\\landscape\\paperw12240\\paperh15840\\margl720\\margr720\\margt720\\margb720\n",
+    "\\pard\\qj\\sl-180\\f0\\fs18 ",
+    "Parameter                 Arm A (N=100)       Arm B (N=100)       \\~\\~\\~\\~\\par\n",
+    "\\pard\\ql\\sl-180\\f0\\fs18 ",
+    "{\\ul ------------------------------------------------------------}   \\par\n",
+    "\\pard\\ql\\sl-180\\f0\\fs18 ",
+    "  Age (years)\tMean\\enspace\\emspace 45.2   \\expnd4\\charscalex90 46.1    \\par\n",
+    "}"
+  )
+  tf <- tempfile(fileext = ".rtf")
+  on.exit(unlink(tf, force = TRUE), add = TRUE)
+  writeBin(charToRaw(enc2utf8(rtf)), tf)
+
+  res <- doc_to_html(tf)
+  expect_equal(res$meta$page_size_pt$orientation, "landscape")
+  expect_equal(res$meta$page_size_pt$width, 792, tolerance = 0.05)
+  expect_equal(res$meta$page_size_pt$height, 612, tolerance = 0.05)
+
+  # Flat fonttbl with nested \*\panose parsed all 3 monospace fonts
+  expect_true("SAS Monospace" %in% res$meta$fonts_used)
+  expect_true(grepl("'SAS Monospace', 'Courier New', 'Liberation Mono', 'Courier', monospace", res$html, fixed = TRUE))
+  expect_true(grepl("font-kerning: none", res$html, fixed = TRUE))
+  expect_true(grepl("font-variant-ligatures: none", res$html, fixed = TRUE))
+
+  # \sl-180 without \slmult0 -> exact 9pt line-height
+  expect_true(grepl("line-height: 9pt", res$html, fixed = TRUE))
+
+  # \qj on monospace never emits word-spacing: -0.025em
+  expect_false(grepl("word-spacing: -0.025em", res$html, fixed = TRUE))
+
+  # Trailing unstyled spaces/\~ stripped on left/justified line, while underlined dashes & leading/internal spaces preserved
+  expect_false(grepl("Arm B \\(N=100\\)\\s+\u00A0", res$html))
+  expect_true(grepl("  Age (years)", res$html, fixed = TRUE))
+  expect_true(grepl("------------------------------------------------------------", res$html, fixed = TRUE))
+
+  # Literal ASCII tab (\t) became .word2html-tab; \enspace/\emspace, \expnd4 (1pt), \charscalex90 (scaleX(0.9)) rendered
+  expect_true(grepl("word2html-tab", res$html, fixed = TRUE))
+  expect_true(grepl("\u2002\u2003", res$html, fixed = TRUE))
+  expect_true(grepl("letter-spacing: 1pt", res$html, fixed = TRUE))
+  expect_true(grepl("scaleX(0.9)", res$html, fixed = TRUE))
+})
+
+test_that("RTF prevents phantom blank lines from \\contextualspace, \\s0 in tables, \\trpaddft0, and stray \\par", {
+  rtf <- paste0(
+    "{\\rtf1\\ansi\\deff0\n",
+    "{\\fonttbl{\\f0\\fmodern\\fprq1 Courier New;}}\n",
+    "{\\stylesheet{\\s0\\f0\\fs20\\sa200 Normal;}{\\s1\\sbasedon0\\sb120\\sa120\\contextualspace TableRow;}}\n",
+    "\\pard\\s1 Line One\\par\n",
+    "\\pard\\s1 Line Two\\par\n",
+    "\\trowd\\trgaph0\\trpaddt144\\trpaddft0\\trpaddb144\\trpaddfb0\\cellx3600\\cellx7200\n",
+    "\\pard\\intbl\\s0 Cell A\\cell\\pard\\intbl\\s0 Cell B\\cell\\row\n",
+    "\\par\n",
+    "\\pard\\intbl\\s0 Cell C\\cell\\pard\\intbl\\s0 Cell D\\cell\\row\n",
+    "\\pard\\page\\par\n",
+    "\\pard PageTwoText\\par\n",
+    "}"
+  )
+  tf <- tempfile(fileext = ".rtf")
+  on.exit(unlink(tf, force = TRUE), add = TRUE)
+  writeBin(charToRaw(enc2utf8(rtf)), tf)
+
+  res <- doc_to_html(tf)
+  # \contextualspace suppressed margin-bottom on Line One and margin-top on Line Two
+  expect_true(grepl("margin-top: 6pt; margin-bottom: 0pt[^>]*>[^<]*<span[^>]*>Line One", res$html))
+  expect_true(grepl("margin-top: 0pt; margin-bottom: 6pt[^>]*>[^<]*<span[^>]*>Line Two", res$html))
+
+  # Stray \par after \row did NOT split the table or inject an empty paragraph
+  expect_equal(res$meta$tables_count, 1L)
+  expect_false(grepl("word2html-empty-p", res$body_html, fixed = TRUE))
+
+  # \s0 \sa200 suppressed in table cells (margin-bottom: 0pt) and \trpaddft0 -> padding-top: 0pt
+  expect_true(grepl("padding-top: 0pt; padding-right: 0pt; padding-bottom: 0pt; padding-left: 0pt[^>]*><p[^>]*margin-bottom: 0pt[^>]*>[^<]*<span[^>]*>Cell A", res$html))
+
+  # \pard\page\par produced 2 pages without a leading empty paragraph on page 2
+  expect_equal(res$meta$page_count, 2L)
+  expect_equal(length(res$ast$pages[[2L]]$blocks), 1L)
+})
+
+test_that("RTF grouped-column vertical merges collapse repeated labels (with or without \\clvmgf) and handle \\v hidden text", {
+  rtf <- paste0(
+    "{\\rtf1\\ansi\\deff0\n",
+    "{\\fonttbl{\\f0 Arial;}}\n",
+    "{\\stylesheet{\\s0\\f0\\fs20 Normal;}{\\s5\\v HiddenMarker;}}\n",
+    "\\trowd\\trhdr\\cellx2160\\cellx5400\n",
+    "\\pard\\intbl Group\\cell\\pard\\intbl Value\\cell\\row\n",
+    # Case 1: explicit \clvmgf + \clvmrg with copied label in row 2
+    "\\trowd\\cellx2160\\cellx5400\n",
+    "\\pard\\intbl Cohort A\\cell\\pard\\intbl 12 (12.0%)\\cell\\row\n",
+    "\\trowd\\clvmrg\\clbrdrb\\brdrs\\brdrw15\\cellx2175\\cellx5400\n",
+    "\\pard\\intbl Cohort A\\cell\\pard\\intbl 18 (18.0%)\\cell\\row\n",
+    # Case 2: \clvmgf + \clvmrg with copied label
+    "\\trowd\\clvmgf\\cellx2160\\cellx5400\n",
+    "\\pard\\intbl Cohort B\\cell\\pard\\intbl 25 (25.0%)\\cell\\row\n",
+    "\\trowd\\clvmrg\\cellx2160\\cellx5400\n",
+    "\\pard\\intbl Cohort B\\cell\\pard\\intbl 30 (30.0%)\\cell\\row\n",
+    "\\pard\\s5 HIDDEN_TEXT {\\v0 VISIBLE_OVERRIDE}\\par\n",
+    "}"
+  )
+  tf <- tempfile(fileext = ".rtf")
+  on.exit(unlink(tf, force = TRUE), add = TRUE)
+  writeBin(charToRaw(enc2utf8(rtf)), tf)
+
+  res <- doc_to_html(tf)
+  tbl <- res$ast$pages[[1L]]$blocks[[1L]]
+  expect_equal(tbl$cols_count, 2L)
+  expect_equal(tbl$rows_count, 5L)
+
+  # Both Cohort A (omitted \clvmgf + 15 twip \cellx jitter) and Cohort B collapsed to rowspan = 2
+  expect_equal(tbl$rows[[2L]]$cells[[1L]]$rowspan, 2L)
+  expect_equal(length(tbl$rows[[3L]]$cells), 1L)
+  expect_equal(tbl$rows[[3L]]$cells[[1L]]$text, "18 (18.0%)")
+  expect_false(is.null(tbl$rows[[2L]]$cells[[1L]]$borders$bottom))
+
+  expect_equal(tbl$rows[[4L]]$cells[[1L]]$rowspan, 2L)
+  expect_equal(length(tbl$rows[[5L]]$cells), 1L)
+  expect_equal(tbl$rows[[5L]]$cells[[1L]]$text, "30 (30.0%)")
+
+  # Only one visible occurrence of Cohort A and Cohort B in rendered HTML
+  expect_equal(length(gregexpr("Cohort A", res$html, fixed = TRUE)[[1L]]), 1L)
+  expect_equal(length(gregexpr("Cohort B", res$html, fixed = TRUE)[[1L]]), 1L)
+
+  # \s5 \v hidden text has display: none and is omitted from AST text, while \v0 is visible
+  expect_true(grepl("display: none[^>]*>HIDDEN_TEXT", res$html))
+  p_ast <- res$ast$pages[[1L]]$blocks[[2L]]
+  expect_false(grepl("HIDDEN_TEXT", p_ast$text, fixed = TRUE))
+  expect_true(grepl("VISIBLE_OVERRIDE", p_ast$text, fixed = TRUE))
+})

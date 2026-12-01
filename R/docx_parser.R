@@ -1147,8 +1147,12 @@ docx_next_list_marker <- function(ctx, num_id, ilvl) {
 docx_rpr_to_css <- function(rpr, ctx = NULL) {
   props <- list()
   if (!is.null(rpr$font)) {
-    props[["font-family"]] <- word_font_stack(rpr$font)
+    props[["font-family"]] <- word_font_stack(rpr$font, is_mono = isTRUE(rpr$is_mono))
     if (!is.null(ctx)) ctx$fonts_used[[rpr$font]] <- TRUE
+    if (is_monospace_font(rpr$font, is_mono = isTRUE(rpr$is_mono))) {
+      props[["font-kerning"]] <- "none"
+      props[["font-variant-ligatures"]] <- "none"
+    }
   }
   if (!is.null(rpr$size_pt)) {
     props[["font-size"]] <- fmt_pt(rpr$size_pt)
@@ -1234,13 +1238,13 @@ docx_rpr_to_css <- function(rpr, ctx = NULL) {
 
 #' Build inline CSS string for a resolved paragraph property list
 #' @noRd
-docx_ppr_to_css <- function(ppr, in_table = FALSE) {
+docx_ppr_to_css <- function(ppr, in_table = FALSE, is_mono = FALSE) {
   props <- list()
   if (!is.null(ppr$align)) {
     props[["text-align"]] <- ppr$align
     # Match Microsoft Word's justification engine, which compresses inter-word
     # spaces slightly (~2-3%) to avoid premature wraps on tightly filled justified lines.
-    if (identical(ppr$align, "justify")) {
+    if (identical(ppr$align, "justify") && !isTRUE(is_mono)) {
       props[["word-spacing"]] <- "-0.025em"
     }
   }

@@ -186,6 +186,22 @@
             else if (nextTab) rng.setEndBefore(nextTab);
             else rng.setEndAfter(p.lastChild);
             segW = rng.getBoundingClientRect().width / pxPerPt;
+            if (stop.align === "decimal") {
+              var walker = document.createTreeWalker(rng.commonAncestorContainer, NodeFilter.SHOW_TEXT, null, false);
+              var tn;
+              while ((tn = walker.nextNode())) {
+                if (!rng.intersectsNode(tn)) continue;
+                var val = tn.nodeValue || "";
+                var dotIdx = val.indexOf(".");
+                if (dotIdx !== -1) {
+                  var decRng = document.createRange();
+                  decRng.setStartAfter(tb);
+                  decRng.setEnd(tn, dotIdx);
+                  segW = decRng.getBoundingClientRect().width / pxPerPt;
+                  break;
+                }
+              }
+            }
           } catch (e) {
             segW = 0;
           }
