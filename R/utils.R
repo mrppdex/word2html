@@ -1230,10 +1230,145 @@ word2html_tab_layout_script <- function() {
       if (origAlign === 'justify') p.style.textAlign = 'left';
     }
   }
+  function getFlowContainer(page) {
+    var body = page.querySelector(':scope > .word2html-page-body');
+    if (!body) return null;
+    if (body.children.length === 1 && body.children[0].classList.contains('word2html-section-flow')) {
+      var cols = parseInt(body.children[0].getAttribute('data-cols') || '1', 10);
+      if (cols > 1) return null;
+      return body.children[0];
+    }
+    return body;
+  }
+  function clonePageShell(page) {
+    var shell = page.cloneNode(false);
+    var hdr = page.querySelector(':scope > .word2html-page-header');
+    if (hdr) shell.appendChild(hdr.cloneNode(true));
+    var newBody = document.createElement('div');
+    newBody.className = 'word2html-page-body';
+    var oldBody = page.querySelector(':scope > .word2html-page-body');
+    if (oldBody && oldBody.getAttribute('style')) newBody.setAttribute('style', oldBody.getAttribute('style'));
+    var target = newBody;
+    if (oldBody && oldBody.children.length === 1 && oldBody.children[0].classList.contains('word2html-section-flow')) {
+      var flowClone = oldBody.children[0].cloneNode(false);
+      newBody.appendChild(flowClone);
+      target = flowClone;
+    }
+    shell.appendChild(newBody);
+    var ftr = page.querySelector(':scope > .word2html-page-footer');
+    if (ftr) shell.appendChild(ftr.cloneNode(true));
+    return { shell: shell, container: target };
+  }
+  function computeRowspanGroupEnds(trs) {
+    var n = trs.length, activeEnds = [], groupEnd = new Array(n);
+    for (var r = 0; r < n; r++) {
+      var col = 0, maxEnd = r, cells = trs[r].children;
+      for (var ci = 0; ci < cells.length; ci++) {
+        while (activeEnds[col] !== undefined && activeEnds[col] >= r) col++;
+        var cs = Math.max(1, parseInt(cells[ci].getAttribute('colspan') || '1', 10));
+        var rs = Math.max(1, parseInt(cells[ci].getAttribute('rowspan') || '1', 10));
+        var endR = Math.min(n - 1, r + rs - 1);
+        if (endR > maxEnd) maxEnd = endR;
+        for (var k = 0; k < cs; k++) activeEnds[col + k] = endR;
+        col += cs;
+      }
+      for (var c = 0; c < activeEnds.length; c++) {
+        if (activeEnds[c] !== undefined && activeEnds[c] >= r && activeEnds[c] > maxEnd) maxEnd = activeEnds[c];
+      }
+      groupEnd[r] = maxEnd;
+    }
+    for (var r2 = 0; r2 < n; r2++) {
+      var ge = groupEnd[r2];
+      for (var scan = r2 + 1; scan <= ge; scan++) { if (groupEnd[scan] > ge) ge = groupEnd[scan]; }
+      groupEnd[r2] = ge;
+    }
+    return groupEnd;
+  }
+  function splitTableWrapAtHeight(wrapEl, containerTop, maxBodyH) {
+    var tbl = wrapEl.querySelector(':scope > table');
+    if (!tbl) return null;
+    var tbody = tbl.querySelector(':scope > tbody');
+    if (!tbody) return null;
+    var trs = Array.prototype.slice.call(tbody.children);
+    if (trs.length <= 1) return null;
+    var groupEnd = computeRowspanGroupEnds(trs), splitIdx = -1, r = 0;
+    while (r < trs.length) {
+      var gEnd = groupEnd[r], lastTr = trs[gEnd];
+      var bottom = lastTr.offsetTop + lastTr.offsetHeight + tbl.offsetTop + wrapEl.offsetTop - containerTop;
+      if (bottom > maxBodyH && r > 0) { splitIdx = r; break; }
+      r = gEnd + 1;
+    }
+    if (splitIdx <= 0) return null;
+    var newWrap = wrapEl.cloneNode(false), newTbl = tbl.cloneNode(false);
+    var colgroup = tbl.querySelector(':scope > colgroup'); if (colgroup) newTbl.appendChild(colgroup.cloneNode(true));
+    var thead = tbl.querySelector(':scope > thead'); if (thead) newTbl.appendChild(thead.cloneNode(true));
+    var newTbody = tbody.cloneNode(false);
+    for (var ri = splitIdx; ri < trs.length; ri++) newTbody.appendChild(trs[ri]);
+    newTbl.appendChild(newTbody); newWrap.appendChild(newTbl);
+    return newWrap;
+  }
+  function paginateOverflowingPages(root) {
+    if (!root) return;
+    var srcPages = Array.prototype.slice.call(root.querySelectorAll('.word2html-page[data-height-pt]'));
+    if (!srcPages.length) return;
+    var addedPages = 0;
+    for (var pi = 0; pi < srcPages.length; pi++) {
+      var curPage = srcPages[pi];
+      if (curPage.getAttribute('data-w2h-paginated') === '1') continue;
+      curPage.setAttribute('data-w2h-paginated', '1');
+      var cs = window.getComputedStyle(curPage);
+      if (cs.minHeight === 'auto') continue;
+      var pageHPt = parseFloat(curPage.getAttribute('data-height-pt') || '0');
+      if (!isFinite(pageHPt) || pageHPt <= 0) continue;
+      var pxPerPt = measurePxPerPt(curPage);
+      var pageHPx = pageHPt * pxPerPt;
+      if (curPage.scrollHeight <= pageHPx + 20 * pxPerPt) continue;
+      var padTop = parseFloat(cs.paddingTop) || 0, padBot = parseFloat(cs.paddingBottom) || 0;
+      var maxBodyH = Math.max(120, pageHPx - padTop - padBot + 4);
+      var iter = 0;
+      while (iter < 500) {
+        iter++;
+        var container = getFlowContainer(curPage);
+        if (!container || container.children.length === 0) break;
+        var children = Array.prototype.slice.call(container.children), containerTop = container.offsetTop, overIdx = -1;
+        for (var ci = 0; ci < children.length; ci++) {
+          var ch = children[ci];
+          if (ch.offsetTop + ch.offsetHeight - containerTop > maxBodyH) { overIdx = ci; break; }
+        }
+        if (overIdx === -1) break;
+        var overEl = children[overIdx], nextWrap = null;
+        if (overEl.classList.contains('word2html-table-wrap')) {
+          var remH = maxBodyH - (overEl.offsetTop - containerTop);
+          if (overIdx === 0 || remH > 72) nextWrap = splitTableWrapAtHeight(overEl, containerTop, maxBodyH);
+        }
+        if (!nextWrap && overIdx === 0 && children.length <= 1) break;
+        var nextObj = clonePageShell(curPage);
+        nextObj.shell.setAttribute('data-w2h-paginated', '1');
+        if (nextWrap) {
+          nextObj.container.appendChild(nextWrap);
+          for (var mi = overIdx + 1; mi < children.length; mi++) nextObj.container.appendChild(children[mi]);
+        } else {
+          var moveStart = overIdx > 0 ? overIdx : 1;
+          for (var mi2 = moveStart; mi2 < children.length; mi2++) nextObj.container.appendChild(children[mi2]);
+        }
+        curPage.parentNode.insertBefore(nextObj.shell, curPage.nextSibling);
+        addedPages++;
+        curPage = nextObj.shell;
+      }
+    }
+    if (addedPages > 0) {
+      var allPages = root.querySelectorAll('.word2html-page');
+      for (var k = 0; k < allPages.length; k++) allPages[k].setAttribute('data-page', String(k + 1));
+    }
+  }
   function run() {
     layoutTabs(document);
+    paginateOverflowingPages(document);
     if (document.fonts && document.fonts.ready) {
-      document.fonts.ready.then(function() { layoutTabs(document); });
+      document.fonts.ready.then(function() {
+        layoutTabs(document);
+        paginateOverflowingPages(document);
+      });
     }
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run);

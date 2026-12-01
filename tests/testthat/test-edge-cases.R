@@ -1033,3 +1033,58 @@ test_that("DOCX vertical merges preserve column indices after preceding non-merg
   expect_equal(count_fixed(res$html, "Col2Merged"), 1L)
   expect_true(grepl('rowspan="3"', res$html, fixed = TRUE))
 })
+
+test_that("Figure-only DOCX, NULL fonts_used in widget, OLE <w:object>, and backslash media targets work cleanly", {
+  # 1. Direct <w:drawing> under <w:p> without <w:r> (empty ctx$fonts_used -> character(0L), never NULL)
+  extra_rels1 <- '  <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>'
+  body_xml1 <- paste0(
+    '<w:p>',
+    '<w:drawing><wp:inline><wp:extent cx="914400" cy="914400"/><wp:docPr id="1" name="Fig 1"/>',
+    '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">',
+    '<pic:pic><pic:blipFill><a:blip r:embed="rIdImg1"/></pic:blipFill></pic:pic>',
+    '</a:graphicData></a:graphic></wp:inline></w:drawing>',
+    '</w:p>'
+  )
+  docx1 <- make_edge_docx(
+    body_xml1,
+    extra_rels = extra_rels1,
+    media = list("image1.png" = tiny_png_raw()),
+    include_styles = FALSE,
+    include_settings = FALSE
+  )
+  on.exit(unlink(docx1, force = TRUE), add = TRUE)
+
+  res1 <- doc_to_html(docx1)
+  expect_identical(res1$meta$fonts_used, character(0L))
+  expect_equal(res1$meta$images_count, 1L)
+
+  item1 <- format_widget_doc_item(res1)
+  expect_true(inherits(item1$meta$fonts_used, "AsIs"))
+  json1 <- jsonlite::toJSON(item1$meta, auto_unbox = TRUE)
+  expect_true(grepl('"fonts_used":[]', json1, fixed = TRUE))
+  expect_no_error(doc_viewer(res1))
+
+  # 2. format_widget_doc_item() resilience even when meta$fonts_used is explicitly NULL
+  res_null <- res1
+  res_null$meta$fonts_used <- NULL
+  expect_no_error(item_null <- format_widget_doc_item(res_null))
+  expect_identical(as.character(item_null$meta$fonts_used), character(0L))
+
+  # 3. OLE <w:object> preview image with Windows backslash media target
+  extra_rels2 <- '  <Relationship Id="rIdOleImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media\\image1.png"/>'
+  body_xml2 <- paste0(
+    '<w:p><w:r><w:object>',
+    '<v:shape style="width:120pt;height:90pt"><v:imagedata r:id="rIdOleImg"/></v:shape>',
+    '</w:object></w:r></w:p>'
+  )
+  docx2 <- make_edge_docx(
+    body_xml2,
+    extra_rels = extra_rels2,
+    media = list("image1.png" = tiny_png_raw())
+  )
+  on.exit(unlink(docx2, force = TRUE), add = TRUE)
+
+  res2 <- doc_to_html(docx2)
+  expect_equal(res2$meta$images_count, 1L)
+  expect_true(grepl("data:image/png;base64,", res2$html, fixed = TRUE))
+})

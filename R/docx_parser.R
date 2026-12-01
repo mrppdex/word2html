@@ -287,13 +287,13 @@ docx_para_is_deleted <- function(p_node) {
     loc <- ch$local
     if (loc %in% c("pPr", "bookmarkStart", "bookmarkEnd", "proofErr", "commentRangeStart",
                    "commentRangeEnd", "permStart", "permEnd")) next
-    if (loc %in% c("hyperlink", "fldSimple", "oMath", "oMathPara", "drawing", "pict")) {
+    if (loc %in% c("hyperlink", "fldSimple", "oMath", "oMathPara", "drawing", "pict", "object")) {
       return(FALSE)
     }
     if (loc == "r") {
       r_kids <- docx_unwrap_nodes(ch$children)
       for (rk in r_kids) {
-        if (rk$local %in% c("t", "drawing", "pict", "tab", "sym", "br", "cr",
+        if (rk$local %in% c("t", "drawing", "pict", "object", "tab", "sym", "br", "cr",
                             "footnoteReference", "endnoteReference", "pgNum",
                             "noBreakHyphen", "oMath", "oMathPara")) {
           if (rk$local != "t" || nzchar(xml_text(rk))) return(FALSE)
@@ -1711,12 +1711,18 @@ docx_resolve_media_data_uri <- function(target, target_mode = "", ctx) {
   if (is.null(target) || !nzchar(target)) return("")
   if (identical(tolower(target_mode %||% ""), "external")) return("")
   tryCatch({
-    clean_t <- sub("^/+", "", target)
-    candidates <- c(
-      file.path(ctx$word_dir, sub("^word/", "", clean_t)),
-      file.path(ctx$word_dir, sub("^\\.\\./", "", clean_t)),
-      file.path(ctx$unzip_dir, clean_t)
-    )
+    clean_t <- sub("^/+", "", gsub("\\\\", "/", target))
+    decoded_t <- tryCatch(utils::URLdecode(clean_t), error = function(e) clean_t)
+    t_variants <- unique(c(clean_t, decoded_t))
+    candidates <- character(0L)
+    for (tv in t_variants) {
+      candidates <- c(
+        candidates,
+        file.path(ctx$word_dir, sub("^word/", "", tv)),
+        file.path(ctx$word_dir, sub("^\\.\\./", "", tv)),
+        file.path(ctx$unzip_dir, tv)
+      )
+    }
     img_path <- NULL
     for (cand in candidates) {
       p <- normalizePath(cand, mustWork = FALSE)
@@ -1928,6 +1934,10 @@ docx_anchor_layout <- function(anchor, w_pt = NULL, is_textbox = FALSE) {
 docx_render_drawing <- function(drawing_node, ctx, rels, page_num = 1L, total_pages = 1L) {
   blip <- xml_find_first(drawing_node, local = "blip")
   ext  <- xml_find_first(drawing_node, local = "extent")
+  if (is.null(ext)) {
+    xfrm <- xml_find_first(drawing_node, local = "xfrm")
+    ext  <- if (!is.null(xfrm)) xml_child(xfrm, local = "ext") else NULL
+  }
   w_pt <- if (!is.null(ext)) emu_to_pt(xml_attr(ext, "cx")) else NULL
   h_pt <- if (!is.null(ext)) emu_to_pt(xml_attr(ext, "cy")) else NULL
   anchor <- xml_child(drawing_node, local = "anchor")
@@ -2258,7 +2268,7 @@ docx_render_run <- function(r_node, base_rpr, ctx, rels, page_num = 1L,
       }
     } else if (loc == "drawing") {
       inner_parts <- c(inner_parts, docx_render_drawing(ch, ctx, rels, page_num = page_num, total_pages = total_pages))
-    } else if (loc == "pict") {
+    } else if (loc %in% c("pict", "object")) {
       inner_parts <- c(inner_parts, docx_render_pict(ch, ctx, rels, page_num = page_num, total_pages = total_pages))
     } else if (loc %in% c("oMath", "oMathPara")) {
       inner_parts <- c(inner_parts, docx_render_omml(ch, ctx, is_para = (loc == "oMathPara")))
@@ -2460,7 +2470,7 @@ docx_render_paragraph <- function(p_node, ctx, rels, in_table = FALSE,
         }
       } else if (sloc == "drawing") {
         parts <- c(parts, docx_render_drawing(sub_ch, ctx, rels, page_num = page_num, total_pages = total_pages))
-      } else if (sloc == "pict") {
+      } else if (sloc %in% c("pict", "object")) {
         parts <- c(parts, docx_render_pict(sub_ch, ctx, rels, page_num = page_num, total_pages = total_pages))
       } else if (sloc %in% c("oMath", "oMathPara")) {
         parts <- c(parts, docx_render_omml(sub_ch, ctx, is_para = (sloc == "oMathPara")))
@@ -2539,7 +2549,7 @@ docx_render_paragraph <- function(p_node, ctx, rels, in_table = FALSE,
       next
     }
 
-    if (loc == "pict") {
+    if (loc %in% c("pict", "object")) {
       emit_html(docx_render_pict(ch, ctx, rels, page_num = page_num, total_pages = total_pages))
       next
     }
@@ -3366,16 +3376,16 @@ docx_para_has_page_break <- function(p_node) {
           next
         }
         has_vis <- (rch$local == "t" && nzchar(xml_text(rch))) ||
-          (rch$local %in% c("drawing", "pict", "oMath", "oMathPara"))
+          (rch$local %in% c("drawing", "pict", "object", "oMath", "oMathPara"))
         if (has_vis) {
           if (found_page_br) seen_content_after <- TRUE else seen_content_before <- TRUE
         }
       }
     } else if (ch$local %in% c("hyperlink", "fldSimple")) {
-      if (nzchar(xml_text(ch)) || !is.null(xml_find_first(ch, local = "drawing")) || !is.null(xml_find_first(ch, local = "pict"))) {
+      if (nzchar(xml_text(ch)) || !is.null(xml_find_first(ch, local = "drawing")) || !is.null(xml_find_first(ch, local = "pict")) || !is.null(xml_find_first(ch, local = "object"))) {
         if (found_page_br) seen_content_after <- TRUE else seen_content_before <- TRUE
       }
-    } else if (ch$local %in% c("drawing", "pict", "oMath", "oMathPara")) {
+    } else if (ch$local %in% c("drawing", "pict", "object", "oMath", "oMathPara")) {
       if (found_page_br) seen_content_after <- TRUE else seen_content_before <- TRUE
     }
   }
@@ -3395,6 +3405,307 @@ docx_para_is_empty_sect_carrier <- function(p_node) {
     if (ch$local != "pPr") return(FALSE)
   }
   TRUE
+}
+
+#' Clone <w:pPr> for a paragraph split across a page break
+#' @noRd
+docx_clone_ppr_for_split <- function(ppr_node, is_first = TRUE, is_last = TRUE) {
+  if (is.null(ppr_node)) return(NULL)
+  out <- new_xml_node(ppr_node$tag, attrs = ppr_node$attrs)
+  for (ch in ppr_node$children) {
+    if (!identical(ch$type, "element")) next
+    loc <- ch$local
+    if (!is_first && loc %in% c("pageBreakBefore", "numPr", "sectPr")) next
+    if (!is_last && loc == "sectPr") next
+    if (!is_first && loc == "ind") {
+      at <- ch$attrs
+      if (length(at) > 0L) {
+        drop <- grepl("(^|:)(firstLine|hanging)$", names(at))
+        at <- at[!drop]
+      }
+      if (length(at) > 0L) xml_append_child(out, new_xml_node(ch$tag, attrs = at))
+      next
+    }
+    if (loc == "spacing" && (!is_first || !is_last)) {
+      at <- ch$attrs
+      if (length(at) > 0L) {
+        drop <- logical(length(at))
+        if (!is_first) drop <- drop | grepl("(^|:)before$", names(at))
+        if (!is_last)  drop <- drop | grepl("(^|:)after$", names(at))
+        at <- at[!drop]
+      }
+      if (length(at) > 0L) xml_append_child(out, new_xml_node(ch$tag, attrs = at))
+      next
+    }
+    xml_append_child(out, ch)
+  }
+  out
+}
+
+#' Split a paragraph (<w:p>) on hard (<w:br w:type="page"/>) and soft (<w:lastRenderedPageBreak/>) page breaks
+#' Returns a list of entries: list(node = <w:p>|NULL, break_before = lgl, break_after = lgl, break_only = lgl)
+#' @noRd
+docx_split_para_on_breaks <- function(p_node) {
+  ppr <- xml_child(p_node, local = "pPr")
+  has_pbb <- FALSE
+  if (!is.null(ppr)) {
+    pbb <- xml_child(ppr, local = "pageBreakBefore")
+    if (!is.null(pbb) && isTRUE(docx_parse_bool(pbb))) has_pbb <- TRUE
+  }
+
+  unwrapped <- docx_unwrap_nodes(p_node$children)
+  has_any_break <- FALSE
+  has_soft_break <- FALSE
+  has_hard_break <- FALSE
+  seen_vis <- FALSE
+  seen_vis_before <- FALSE
+  seen_vis_after <- FALSE
+
+  for (ch in unwrapped) {
+    loc <- ch$local
+    if (loc == "pPr") next
+    if (loc == "lastRenderedPageBreak") {
+      has_any_break <- TRUE
+      has_soft_break <- TRUE
+      next
+    }
+    if (loc == "r") {
+      for (rch in docx_unwrap_nodes(ch$children)) {
+        if (rch$local == "rPr") next
+        if (rch$local == "br" && identical(tolower(xml_attr(rch, "w:type", "")), "page")) {
+          has_any_break <- TRUE
+          has_hard_break <- TRUE
+          next
+        }
+        if (rch$local == "lastRenderedPageBreak") {
+          has_any_break <- TRUE
+          has_soft_break <- TRUE
+          next
+        }
+        has_vis <- (rch$local == "t" && nzchar(xml_text(rch))) ||
+          (rch$local %in% c("drawing", "pict", "object", "oMath", "oMathPara", "tab", "sym",
+                            "footnoteReference", "endnoteReference", "pgNum", "noBreakHyphen"))
+        if (has_vis) {
+          seen_vis <- TRUE
+          if (has_any_break) seen_vis_after <- TRUE else seen_vis_before <- TRUE
+        }
+      }
+      next
+    }
+    if (loc %in% c("hyperlink", "fldSimple")) {
+      if (nzchar(xml_text(ch)) ||
+          !is.null(xml_find_first(ch, local = "drawing")) ||
+          !is.null(xml_find_first(ch, local = "pict")) ||
+          !is.null(xml_find_first(ch, local = "object"))) {
+        seen_vis <- TRUE
+        if (has_any_break) seen_vis_after <- TRUE else seen_vis_before <- TRUE
+      }
+      next
+    }
+    if (loc %in% c("drawing", "pict", "object", "oMath", "oMathPara")) {
+      seen_vis <- TRUE
+      if (has_any_break) seen_vis_after <- TRUE else seen_vis_before <- TRUE
+    }
+  }
+
+  # Fast path: no inline hard or soft page breaks
+  if (!has_any_break) {
+    return(list(list(node = p_node, break_before = has_pbb, break_after = FALSE, break_only = FALSE)))
+  }
+
+  # Pure hard page-break paragraph (no visible content and no soft break) -> preserve "only" semantics
+  if (!seen_vis && has_hard_break && !has_soft_break) {
+    return(list(list(node = NULL, break_before = FALSE, break_after = FALSE, break_only = TRUE)))
+  }
+
+  # Single-side breaks (only before or only after visible content)
+  if (!seen_vis_before && seen_vis_after) {
+    return(list(list(node = p_node, break_before = TRUE, break_after = FALSE, break_only = FALSE)))
+  }
+  if (seen_vis_before && !seen_vis_after) {
+    return(list(list(node = p_node, break_before = has_pbb, break_after = TRUE, break_only = FALSE)))
+  }
+  if (!seen_vis) {
+    return(list(list(node = p_node, break_before = TRUE, break_after = FALSE, break_only = FALSE)))
+  }
+
+  # Mid-paragraph break(s): split into segments across <w:lastRenderedPageBreak/> / <w:br w:type="page"/>
+  segments <- list(list())
+  cur_seg <- 1L
+  for (ch in unwrapped) {
+    loc <- ch$local
+    if (loc == "pPr") next
+    if (loc == "lastRenderedPageBreak") {
+      if (length(segments[[cur_seg]]) > 0L) {
+        cur_seg <- cur_seg + 1L
+        segments[[cur_seg]] <- list()
+      }
+      next
+    }
+    if (loc == "r") {
+      r_kids <- docx_unwrap_nodes(ch$children)
+      rpr_n <- xml_child(ch, local = "rPr")
+      run_has_brk <- FALSE
+      for (rk in r_kids) {
+        if ((rk$local == "br" && identical(tolower(xml_attr(rk, "w:type", "")), "page")) ||
+            rk$local == "lastRenderedPageBreak") {
+          run_has_brk <- TRUE
+          break
+        }
+      }
+      if (!run_has_brk) {
+        segments[[cur_seg]][[length(segments[[cur_seg]]) + 1L]] <- ch
+        next
+      }
+      cur_rk <- list()
+      flush_run <- function() {
+        if (length(cur_rk) > 0L) {
+          nr <- new_xml_node(ch$tag, attrs = ch$attrs)
+          if (!is.null(rpr_n)) xml_append_child(nr, rpr_n)
+          for (knode in cur_rk) xml_append_child(nr, knode)
+          segments[[cur_seg]][[length(segments[[cur_seg]]) + 1L]] <<- nr
+          cur_rk <<- list()
+        }
+      }
+      for (rk in r_kids) {
+        if (rk$local == "rPr") next
+        if ((rk$local == "br" && identical(tolower(xml_attr(rk, "w:type", "")), "page")) ||
+            rk$local == "lastRenderedPageBreak") {
+          flush_run()
+          if (length(segments[[cur_seg]]) > 0L) {
+            cur_seg <- cur_seg + 1L
+            segments[[cur_seg]] <- list()
+          }
+        } else {
+          cur_rk[[length(cur_rk) + 1L]] <- rk
+        }
+      }
+      flush_run()
+      next
+    }
+    segments[[cur_seg]][[length(segments[[cur_seg]]) + 1L]] <- ch
+  }
+
+  # Drop empty trailing/leading segments while preserving break count
+  non_empty <- Filter(function(s) length(s) > 0L, segments)
+  if (length(non_empty) <= 1L) {
+    return(list(list(node = p_node, break_before = has_pbb || !seen_vis_before, break_after = !seen_vis_after, break_only = FALSE)))
+  }
+
+  n_seg <- length(non_empty)
+  out <- vector("list", n_seg)
+  for (s in seq_len(n_seg)) {
+    np <- new_xml_node(p_node$tag, attrs = p_node$attrs)
+    sppr <- docx_clone_ppr_for_split(ppr, is_first = (s == 1L), is_last = (s == n_seg))
+    if (!is.null(sppr)) xml_append_child(np, sppr)
+    for (knode in non_empty[[s]]) xml_append_child(np, knode)
+    out[[s]] <- list(
+      node         = np,
+      break_before = if (s == 1L) has_pbb else TRUE,
+      break_after  = FALSE,
+      break_only   = FALSE
+    )
+  }
+  out
+}
+
+#' Check whether a table row (<w:tr>) contains a hard or soft page break trigger
+#' @noRd
+docx_row_has_page_break <- function(tr_node) {
+  for (tc in docx_unwrap_nodes(tr_node$children)) {
+    if (!identical(tc$local, "tc")) next
+    for (ch in docx_unwrap_nodes(tc$children)) {
+      if (!identical(ch$local, "p")) next
+      ppr <- xml_child(ch, local = "pPr")
+      if (!is.null(ppr)) {
+        pbb <- xml_child(ppr, local = "pageBreakBefore")
+        if (!is.null(pbb) && isTRUE(docx_parse_bool(pbb))) return(TRUE)
+      }
+      for (pch in docx_unwrap_nodes(ch$children)) {
+        if (pch$local == "lastRenderedPageBreak") return(TRUE)
+        if (pch$local == "r") {
+          for (rk in docx_unwrap_nodes(pch$children)) {
+            if (rk$local == "lastRenderedPageBreak") return(TRUE)
+            if (rk$local == "br" && identical(tolower(xml_attr(rk, "w:type", "")), "page")) return(TRUE)
+          }
+        }
+      }
+    }
+  }
+  FALSE
+}
+
+#' Split a table (<w:tbl>) across page breaks while repeating leading <w:tblHeader/> rows
+#' @noRd
+docx_split_table_on_breaks <- function(tbl_node) {
+  kids <- docx_unwrap_nodes(tbl_node$children)
+  setup_nodes <- list()
+  rows <- list()
+  for (ch in kids) {
+    if (ch$local %in% c("tblPr", "tblGrid")) {
+      setup_nodes[[length(setup_nodes) + 1L]] <- ch
+    } else if (ch$local == "tr" && !docx_row_is_deleted(ch)) {
+      rows[[length(rows) + 1L]] <- ch
+    }
+  }
+  if (length(rows) == 0L) {
+    return(list(list(node = tbl_node, break_before = FALSE)))
+  }
+
+  row_breaks <- vapply(rows, docx_row_has_page_break, logical(1L))
+  if (!any(row_breaks)) {
+    return(list(list(node = tbl_node, break_before = FALSE)))
+  }
+
+  # Collect leading contiguous <w:tblHeader/> rows
+  header_rows <- list()
+  for (r in seq_along(rows)) {
+    trpr <- xml_child(rows[[r]], local = "trPr")
+    th <- if (!is.null(trpr)) xml_child(trpr, local = "tblHeader") else NULL
+    if (!is.null(th) && isTRUE(docx_parse_bool(th))) {
+      header_rows[[length(header_rows) + 1L]] <- rows[[r]]
+    } else {
+      break
+    }
+  }
+
+  build_tbl <- function(slice_rows) {
+    nt <- new_xml_node(tbl_node$tag, attrs = tbl_node$attrs)
+    for (sn in setup_nodes) xml_append_child(nt, sn)
+    for (sr in slice_rows) xml_append_child(nt, sr)
+    nt
+  }
+
+  slices <- list()
+  cur_rows <- list()
+  has_data_row <- FALSE
+  first_break_before <- FALSE
+  n_hdr <- length(header_rows)
+
+  for (r in seq_along(rows)) {
+    is_hdr <- (r <= n_hdr)
+    if (row_breaks[r]) {
+      if (!has_data_row) {
+        first_break_before <- TRUE
+      } else {
+        slices[[length(slices) + 1L]] <- list(
+          node         = build_tbl(cur_rows),
+          break_before = if (length(slices) == 0L) first_break_before else TRUE
+        )
+        cur_rows <- if (!is_hdr && n_hdr > 0L) header_rows else list()
+        has_data_row <- FALSE
+      }
+    }
+    cur_rows[[length(cur_rows) + 1L]] <- rows[[r]]
+    if (!is_hdr) has_data_row <- TRUE
+  }
+  if (length(cur_rows) > 0L) {
+    slices[[length(slices) + 1L]] <- list(
+      node         = build_tbl(cur_rows),
+      break_before = if (length(slices) == 0L) first_break_before else TRUE
+    )
+  }
+  slices
 }
 
 # --- Main DOCX Entry Point ---------------------------------------------------
@@ -3544,23 +3855,40 @@ docx_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
     sec <- sections[[si]]
     is_cont <- (si > 1L) && identical(tolower(sec$sectPr$break_type %||% "nextPage"), "continuous")
 
-    # Split this section's blocks by explicit page breaks
+    # Split this section's blocks by hard & soft page breaks (<w:br w:type="page"/>,
+    # <w:pageBreakBefore/>, <w:lastRenderedPageBreak/>) across paragraphs and tables
     sec_chunks <- list()
     cur_chunk <- list()
     for (blk in sec$blocks) {
       if (docx_para_is_empty_sect_carrier(blk)) next
-      if (identical(blk$local, "p") && docx_para_is_deleted(blk)) next
-      pb <- if (identical(blk$local, "p")) docx_para_has_page_break(blk) else NULL
-      if (identical(pb, "only")) {
-        sec_chunks[[length(sec_chunks) + 1L]] <- cur_chunk
-        cur_chunk <- list()
-      } else if (identical(pb, "before") && length(cur_chunk) > 0L) {
-        sec_chunks[[length(sec_chunks) + 1L]] <- cur_chunk
-        cur_chunk <- list(blk)
-      } else if (identical(pb, "after")) {
-        cur_chunk[[length(cur_chunk) + 1L]] <- blk
-        sec_chunks[[length(sec_chunks) + 1L]] <- cur_chunk
-        cur_chunk <- list()
+      if (identical(blk$local, "p")) {
+        if (docx_para_is_deleted(blk)) next
+        pieces <- docx_split_para_on_breaks(blk)
+        for (pc in pieces) {
+          if (isTRUE(pc$break_only)) {
+            sec_chunks[[length(sec_chunks) + 1L]] <- cur_chunk
+            cur_chunk <- list()
+          } else {
+            if (isTRUE(pc$break_before) && length(cur_chunk) > 0L) {
+              sec_chunks[[length(sec_chunks) + 1L]] <- cur_chunk
+              cur_chunk <- list()
+            }
+            if (!is.null(pc$node)) cur_chunk[[length(cur_chunk) + 1L]] <- pc$node
+            if (isTRUE(pc$break_after)) {
+              sec_chunks[[length(sec_chunks) + 1L]] <- cur_chunk
+              cur_chunk <- list()
+            }
+          }
+        }
+      } else if (identical(blk$local, "tbl")) {
+        slices <- docx_split_table_on_breaks(blk)
+        for (sl in slices) {
+          if (isTRUE(sl$break_before) && length(cur_chunk) > 0L) {
+            sec_chunks[[length(sec_chunks) + 1L]] <- cur_chunk
+            cur_chunk <- list()
+          }
+          if (!is.null(sl$node)) cur_chunk[[length(cur_chunk) + 1L]] <- sl$node
+        }
       } else {
         cur_chunk[[length(cur_chunk) + 1L]] <- blk
       }
@@ -3787,8 +4115,9 @@ docx_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
     "@page { size: ", fmt_pt(first_sp$width_pt), " ", fmt_pt(first_sp$height_pt),
     "; margin: 0; }\n"
   )
+  fonts_used_vec <- sort(names(ctx$fonts_used) %||% character(0L))
   font_face_css <- word_font_face_css(
-    fonts_used      = sort(names(ctx$fonts_used)),
+    fonts_used      = fonts_used_vec,
     font_url_prefix = font_url_prefix,
     embed_fonts     = embed_fonts
   )
@@ -3827,7 +4156,7 @@ docx_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
                             orientation = first_sp$orientation),
     margins_pt       = list(top = first_sp$margin_top_pt, right = first_sp$margin_right_pt,
                             bottom = first_sp$margin_bottom_pt, left = first_sp$margin_left_pt),
-    fonts_used       = sort(names(ctx$fonts_used)),
+    fonts_used       = fonts_used_vec,
     paragraphs_count = ctx$paragraphs_count,
     tables_count     = ctx$tables_count,
     images_count     = ctx$images_count,

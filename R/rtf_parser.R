@@ -3081,8 +3081,9 @@ rtf_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
   print_page_css <- paste0(
     "@page { size: ", fmt_pt(sp$width_pt), " ", fmt_pt(sp$height_pt), "; margin: 0; }\n"
   )
+  fonts_used_vec <- sort(names(ctx$fonts_used) %||% character(0L))
   font_face_css <- word_font_face_css(
-    fonts_used      = sort(names(ctx$fonts_used)),
+    fonts_used      = fonts_used_vec,
     font_url_prefix = font_url_prefix,
     embed_fonts     = embed_fonts
   )
@@ -3120,7 +3121,7 @@ rtf_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
     page_size_pt     = list(width = sp$width_pt, height = sp$height_pt, orientation = sp$orientation),
     margins_pt       = list(top = sp$margin_top_pt, right = sp$margin_right_pt,
                             bottom = sp$margin_bottom_pt, left = sp$margin_left_pt),
-    fonts_used       = sort(names(ctx$fonts_used)),
+    fonts_used       = fonts_used_vec,
     paragraphs_count = ctx$paragraphs_count,
     tables_count     = ctx$tables_count,
     images_count     = ctx$images_count,

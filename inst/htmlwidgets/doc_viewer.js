@@ -225,6 +225,210 @@
     }
   }
 
+  function measureUnscaledPxPerPt(container) {
+    if (!container) return 96 / 72;
+    var probe = document.createElement("span");
+    probe.style.cssText =
+      "display:inline-block;width:100pt;height:0;visibility:hidden;position:absolute;pointer-events:none;";
+    container.appendChild(probe);
+    var w = probe.offsetWidth;
+    container.removeChild(probe);
+    return w > 10 ? w / 100 : 96 / 72;
+  }
+
+  function getFlowContainer(page) {
+    var body = page.querySelector(":scope > .word2html-page-body");
+    if (!body) return null;
+    if (body.children.length === 1 && body.children[0].classList.contains("word2html-section-flow")) {
+      var cols = parseInt(body.children[0].getAttribute("data-cols") || "1", 10);
+      if (cols > 1) return null;
+      return body.children[0];
+    }
+    return body;
+  }
+
+  function clonePageShell(page) {
+    var shell = page.cloneNode(false);
+    var hdr = page.querySelector(":scope > .word2html-page-header");
+    if (hdr) shell.appendChild(hdr.cloneNode(true));
+    var newBody = document.createElement("div");
+    newBody.className = "word2html-page-body";
+    var oldBody = page.querySelector(":scope > .word2html-page-body");
+    if (oldBody && oldBody.getAttribute("style")) {
+      newBody.setAttribute("style", oldBody.getAttribute("style"));
+    }
+    var targetContainer = newBody;
+    if (oldBody && oldBody.children.length === 1 && oldBody.children[0].classList.contains("word2html-section-flow")) {
+      var flowClone = oldBody.children[0].cloneNode(false);
+      newBody.appendChild(flowClone);
+      targetContainer = flowClone;
+    }
+    shell.appendChild(newBody);
+    var ftr = page.querySelector(":scope > .word2html-page-footer");
+    if (ftr) shell.appendChild(ftr.cloneNode(true));
+    return { shell: shell, container: targetContainer };
+  }
+
+  function computeRowspanGroupEnds(trs) {
+    var n = trs.length;
+    var activeEnds = [];
+    var groupEnd = new Array(n);
+    for (var r = 0; r < n; r++) {
+      var col = 0;
+      var maxEnd = r;
+      var cells = trs[r].children;
+      for (var ci = 0; ci < cells.length; ci++) {
+        while (activeEnds[col] !== undefined && activeEnds[col] >= r) col++;
+        var cs = Math.max(1, parseInt(cells[ci].getAttribute("colspan") || "1", 10));
+        var rs = Math.max(1, parseInt(cells[ci].getAttribute("rowspan") || "1", 10));
+        var endR = Math.min(n - 1, r + rs - 1);
+        if (endR > maxEnd) maxEnd = endR;
+        for (var k = 0; k < cs; k++) {
+          activeEnds[col + k] = endR;
+        }
+        col += cs;
+      }
+      for (var c = 0; c < activeEnds.length; c++) {
+        if (activeEnds[c] !== undefined && activeEnds[c] >= r && activeEnds[c] > maxEnd) {
+          maxEnd = activeEnds[c];
+        }
+      }
+      groupEnd[r] = maxEnd;
+    }
+    for (var r2 = 0; r2 < n; r2++) {
+      var ge = groupEnd[r2];
+      for (var scan = r2 + 1; scan <= ge; scan++) {
+        if (groupEnd[scan] > ge) ge = groupEnd[scan];
+      }
+      groupEnd[r2] = ge;
+    }
+    return groupEnd;
+  }
+
+  function splitTableWrapAtHeight(wrapEl, containerTop, maxBodyH) {
+    var tbl = wrapEl.querySelector(":scope > table");
+    if (!tbl) return null;
+    var tbody = tbl.querySelector(":scope > tbody");
+    if (!tbody) return null;
+    var trs = Array.prototype.slice.call(tbody.children);
+    if (trs.length <= 1) return null;
+
+    var groupEnd = computeRowspanGroupEnds(trs);
+    var splitIdx = -1;
+    var r = 0;
+    while (r < trs.length) {
+      var gEnd = groupEnd[r];
+      var lastTr = trs[gEnd];
+      var bottom = lastTr.offsetTop + lastTr.offsetHeight + tbl.offsetTop + wrapEl.offsetTop - containerTop;
+      if (bottom > maxBodyH && r > 0) {
+        splitIdx = r;
+        break;
+      }
+      r = gEnd + 1;
+    }
+    if (splitIdx <= 0) return null;
+
+    var newWrap = wrapEl.cloneNode(false);
+    var newTbl = tbl.cloneNode(false);
+    var colgroup = tbl.querySelector(":scope > colgroup");
+    if (colgroup) newTbl.appendChild(colgroup.cloneNode(true));
+    var thead = tbl.querySelector(":scope > thead");
+    if (thead) newTbl.appendChild(thead.cloneNode(true));
+    var newTbody = tbody.cloneNode(false);
+    for (var ri = splitIdx; ri < trs.length; ri++) {
+      newTbody.appendChild(trs[ri]);
+    }
+    newTbl.appendChild(newTbody);
+    newWrap.appendChild(newTbl);
+    return newWrap;
+  }
+
+  function paginateOverflowingPages(root) {
+    if (!root) return 0;
+    var srcPages = Array.prototype.slice.call(root.querySelectorAll(".word2html-page[data-height-pt]"));
+    if (!srcPages.length) return 0;
+    var addedPages = 0;
+
+    for (var pi = 0; pi < srcPages.length; pi++) {
+      var curPage = srcPages[pi];
+      if (curPage.getAttribute("data-w2h-paginated") === "1") continue;
+      curPage.setAttribute("data-w2h-paginated", "1");
+
+      var cs = window.getComputedStyle(curPage);
+      if (cs.minHeight === "auto") continue;
+      var pageHPt = parseFloat(curPage.getAttribute("data-height-pt") || "0");
+      if (!isFinite(pageHPt) || pageHPt <= 0) continue;
+
+      var pxPerPt = measureUnscaledPxPerPt(curPage);
+      var pageHPx = pageHPt * pxPerPt;
+      if (curPage.scrollHeight <= pageHPx + 20 * pxPerPt) continue;
+
+      var padTop = parseFloat(cs.paddingTop) || 0;
+      var padBot = parseFloat(cs.paddingBottom) || 0;
+      var maxBodyH = Math.max(120, pageHPx - padTop - padBot + 4);
+
+      var iter = 0;
+      while (iter < 500) {
+        iter++;
+        var container = getFlowContainer(curPage);
+        if (!container || container.children.length === 0) break;
+        var children = Array.prototype.slice.call(container.children);
+        var containerTop = container.offsetTop;
+
+        var overIdx = -1;
+        for (var ci = 0; ci < children.length; ci++) {
+          var ch = children[ci];
+          var bottom = ch.offsetTop + ch.offsetHeight - containerTop;
+          if (bottom > maxBodyH) {
+            overIdx = ci;
+            break;
+          }
+        }
+        if (overIdx === -1) break;
+
+        var overEl = children[overIdx];
+        var nextWrap = null;
+        if (overEl.classList.contains("word2html-table-wrap")) {
+          var remH = maxBodyH - (overEl.offsetTop - containerTop);
+          if (overIdx === 0 || remH > 72) {
+            nextWrap = splitTableWrapAtHeight(overEl, containerTop, maxBodyH);
+          }
+        }
+
+        if (!nextWrap && overIdx === 0 && children.length <= 1) {
+          break;
+        }
+
+        var nextObj = clonePageShell(curPage);
+        nextObj.shell.setAttribute("data-w2h-paginated", "1");
+        if (nextWrap) {
+          nextObj.container.appendChild(nextWrap);
+          for (var mi = overIdx + 1; mi < children.length; mi++) {
+            nextObj.container.appendChild(children[mi]);
+          }
+        } else {
+          var moveStart = overIdx > 0 ? overIdx : 1;
+          for (var mi2 = moveStart; mi2 < children.length; mi2++) {
+            nextObj.container.appendChild(children[mi2]);
+          }
+        }
+
+        curPage.parentNode.insertBefore(nextObj.shell, curPage.nextSibling);
+        addedPages++;
+        curPage = nextObj.shell;
+      }
+    }
+
+    if (addedPages > 0) {
+      var allPages = root.querySelectorAll(".word2html-page");
+      for (var k = 0; k < allPages.length; k++) {
+        allPages[k].setAttribute("data-page", String(k + 1));
+      }
+      return allPages.length;
+    }
+    return 0;
+  }
+
   function createDocViewerInstance(el) {
     var state = {
       docs: [],
@@ -293,9 +497,19 @@
       }
     }
 
-    function triggerFontsAndLayout(sr, cssText) {
-      var relayout = function () { layoutTabsInShadow(sr); };
-      requestAnimationFrame(relayout);
+    function triggerFontsAndLayout(sr, cssText, viewMode, onPagesChanged) {
+      var paginatedOnce = false;
+      var relayout = function (allowPaginate) {
+        layoutTabsInShadow(sr);
+        if (allowPaginate && !paginatedOnce && viewMode !== "web") {
+          paginatedOnce = true;
+          var newTotal = paginateOverflowingPages(sr);
+          if (newTotal > 0 && typeof onPagesChanged === "function") {
+            onPagesChanged(newTotal);
+          }
+        }
+      };
+      requestAnimationFrame(function () { relayout(false); });
       if (document.fonts) {
         var fontFams = [];
         var fm;
@@ -307,20 +521,22 @@
           return document.fonts.load("11pt '" + fam + "'").catch(function () {});
         });
         Promise.all(loads).then(function () {
-          requestAnimationFrame(relayout);
+          requestAnimationFrame(function () { relayout(true); });
         });
         if (document.fonts.ready) {
-          document.fonts.ready.then(function () { requestAnimationFrame(relayout); });
+          document.fonts.ready.then(function () {
+            requestAnimationFrame(function () { relayout(true); });
+          });
         }
         if (typeof document.fonts.addEventListener === "function") {
-          var onDone = function () { requestAnimationFrame(relayout); };
+          var onDone = function () { requestAnimationFrame(function () { relayout(false); }); };
           document.fonts.addEventListener("loadingdone", onDone);
           fontDoneCleanups.push(function () {
             document.fonts.removeEventListener("loadingdone", onDone);
           });
         }
       }
-      setTimeout(relayout, 200);
+      setTimeout(function () { relayout(true); }, 200);
     }
 
     function computeFitWidthScale(viewportEl, doc) {
@@ -368,7 +584,7 @@
       return Math.round(scale * 100);
     }
 
-    function mountDocumentIntoShadow(hostEl, doc, viewMode) {
+    function mountDocumentIntoShadow(hostEl, doc, viewMode, onPagesChanged) {
       // Chromium/WebKit require @font-face in outer light DOM to resolve inside ShadowRoot
       hoistDocumentFontFaces(doc.css || "");
       var sr = hostEl.shadowRoot || hostEl.attachShadow({ mode: "open" });
@@ -393,7 +609,7 @@
         "<style>" + (doc.css || "") + modeOverrides + searchHighlightCss + "</style>" +
         (doc.body_html || "");
 
-      triggerFontsAndLayout(sr, doc.css || "");
+      triggerFontsAndLayout(sr, doc.css || "", viewMode, onPagesChanged);
       return sr;
     }
 
@@ -1170,7 +1386,29 @@
         var viewport = paneEl.querySelector(".w2h-viewport");
         var stage = paneEl.querySelector(".w2h-zoom-stage");
         if (host && doc) {
-          var sr = mountDocumentIntoShadow(host, doc, state.mode === "web" ? "web" : "page");
+          var onPages = (pIdx === 0) ? function (newCount) {
+            state.totalPages = newCount;
+            if (doc.meta) doc.meta.page_count = newCount;
+            var totalEl = el.querySelector(".w2h-page-total");
+            if (totalEl) totalEl.textContent = "/ " + newCount;
+            var tabMeta = el.querySelector('.w2h-tab[data-tab-idx="' + docIdx + '"] .w2h-tab-meta');
+            if (tabMeta) tabMeta.textContent = newCount + "p";
+            if (state.sideTab === "thumbs" && state.showOutline) {
+              var sideBody = el.querySelector(".w2h-side-body");
+              if (sideBody) {
+                sideBody.innerHTML = buildThumbnailsHtml(doc);
+                el.querySelectorAll(".w2h-thumb-card[data-page-num]").forEach(function (card) {
+                  card.addEventListener("click", function () {
+                    scrollToPage(Number(card.getAttribute("data-page-num")));
+                  });
+                });
+                mountThumbnails();
+              }
+            }
+            setupPageIntersectionObserver();
+            updatePageIndicatorUI();
+          } : null;
+          var sr = mountDocumentIntoShadow(host, doc, state.mode === "web" ? "web" : "page", onPages);
           shadowRoots.push(sr);
           paneRefs.push({ viewport: viewport, stage: stage, doc: doc });
         }

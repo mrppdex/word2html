@@ -557,3 +557,125 @@ test_that("DOCX Word tab-stop grid snapping aligns trailing dates on one line wi
   expect_true(widths[1L] < 36)
   expect_true(widths[7L] < 36)
 })
+
+test_that("DOCX honors lastRenderedPageBreak (para, mid-run, and inside tbl) without blank pages", {
+  tmp <- tempfile("docx_soft_pb_")
+  dir.create(tmp, recursive = TRUE)
+  out_docx <- tempfile("docx_soft_pb_", fileext = ".docx")
+  on.exit({ unlink(tmp, recursive = TRUE, force = TRUE); unlink(out_docx, force = TRUE) }, add = TRUE)
+
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>
+</Types>', file.path(tmp, "[Content_Types].xml"))
+
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>', file.path(tmp, "_rels", ".rels"))
+
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="1">
+    <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
+</w:numbering>', file.path(tmp, "word", "numbering.xml"))
+
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>
+</Relationships>', file.path(tmp, "word", "_rels", "document.xml.rels"))
+
+  # 1. Paragraph breaks:
+  # - Page 1: P1_START + numbered list item split mid-run by <w:lastRenderedPageBreak/>
+  # - Page 2: continuation of numbered item (must NOT repeat list marker or firstLine indent)
+  #           + hard <w:br w:type="page"/>
+  # - Page 3: starts with redundant <w:lastRenderedPageBreak/> (must NOT create a blank Page 3!)
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>P1_START</w:t></w:r></w:p>
+    <w:p>
+      <w:pPr>
+        <w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>
+        <w:ind w:left="360" w:firstLine="360"/>
+      </w:pPr>
+      <w:r><w:t>SPLIT_BEFORE</w:t><w:lastRenderedPageBreak/><w:t>SPLIT_AFTER</w:t></w:r>
+    </w:p>
+    <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+    <w:p><w:r><w:lastRenderedPageBreak/><w:t>P3_AFTER_HARD_AND_SOFT</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>
+  </w:body>
+</w:document>', file.path(tmp, "word", "document.xml"))
+
+  pack_docx_dir(tmp, out_docx)
+  res <- doc_to_html(out_docx)
+
+  expect_equal(res$meta$page_count, 3L)
+  expect_true(grepl("P1_START", res$ast$pages[[1L]]$blocks[[1L]]$text, fixed = TRUE))
+  expect_true(grepl("SPLIT_BEFORE", res$ast$pages[[1L]]$blocks[[2L]]$text, fixed = TRUE))
+  expect_false(grepl("SPLIT_AFTER", res$ast$pages[[1L]]$blocks[[2L]]$text, fixed = TRUE))
+  expect_true(grepl("SPLIT_AFTER", res$ast$pages[[2L]]$blocks[[1L]]$text, fixed = TRUE))
+  # List marker "1." appears only on Page 1, not repeated on Page 2 continuation
+  expect_equal(length(gregexpr("word2html-list-marker", res$body_html, fixed = TRUE)[[1L]]), 1L)
+  expect_true(grepl("P3_AFTER_HARD_AND_SOFT", res$ast$pages[[3L]]$blocks[[1L]]$text, fixed = TRUE))
+  expect_true(grepl("paginateOverflowingPages", res$html, fixed = TRUE))
+
+  # 2. Multi-page table with <w:tblHeader/> and row-level <w:lastRenderedPageBreak/> + <w:pageBreakBefore/>
+  tmp_tbl <- tempfile("docx_tbl_pb_")
+  dir.create(tmp_tbl, recursive = TRUE)
+  out_tbl <- tempfile("docx_tbl_pb_", fileext = ".docx")
+  on.exit({ unlink(tmp_tbl, recursive = TRUE, force = TRUE); unlink(out_tbl, force = TRUE) }, add = TRUE)
+
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>', file.path(tmp_tbl, "[Content_Types].xml"))
+
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>', file.path(tmp_tbl, "_rels", ".rels"))
+
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:tbl>
+      <w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>
+      <w:tr>
+        <w:trPr><w:tblHeader/></w:trPr>
+        <w:tc><w:p><w:r><w:t>HDR_COL1</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>HDR_COL2</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>ROW_P1</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>VAL1</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:lastRenderedPageBreak/><w:t>ROW_P2</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>VAL2</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>ROW_P3</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>VAL3</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>
+  </w:body>
+</w:document>', file.path(tmp_tbl, "word", "document.xml"))
+
+  pack_docx_dir(tmp_tbl, out_tbl)
+  res_tbl <- doc_to_html(out_tbl)
+
+  expect_equal(res_tbl$meta$page_count, 3L)
+  expect_equal(length(gregexpr("HDR_COL1", res_tbl$html, fixed = TRUE)[[1L]]), 3L)
+  expect_true(grepl("ROW_P1", res_tbl$ast$pages[[1L]]$blocks[[1L]]$rows[[2L]]$cells[[1L]]$text, fixed = TRUE))
+  expect_true(grepl("ROW_P2", res_tbl$ast$pages[[2L]]$blocks[[1L]]$rows[[2L]]$cells[[1L]]$text, fixed = TRUE))
+  expect_true(grepl("ROW_P3", res_tbl$ast$pages[[3L]]$blocks[[1L]]$rows[[2L]]$cells[[1L]]$text, fixed = TRUE))
+})
