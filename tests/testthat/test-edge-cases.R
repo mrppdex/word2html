@@ -989,3 +989,47 @@ test_that("Shiny output/render bindings and doc_viewer_proxy() API work cleanly"
   expect_equal(sent[[4L]]$message$args$zoom, 150)
   expect_equal(sent[[5L]]$message$args$theme, "dark")
 })
+
+test_that("DOCX vertical merges preserve column indices after preceding non-merged rows and in col 2", {
+  non_merged_row <- paste0(
+    '<w:tr>',
+    '<w:tc><w:p><w:r><w:t>H1</w:t></w:r></w:p></w:tc>',
+    '<w:tc><w:p><w:r><w:t>H2</w:t></w:r></w:p></w:tc>',
+    '<w:tc><w:p><w:r><w:t>H3</w:t></w:r></w:p></w:tc>',
+    '</w:tr>'
+  )
+
+  body_xml <- paste0(
+    '<w:tbl>',
+    '<w:tblGrid><w:gridCol w:w="2400"/><w:gridCol w:w="2400"/><w:gridCol w:w="2400"/></w:tblGrid>',
+    non_merged_row, non_merged_row, non_merged_row, non_merged_row,
+    '<w:tr>',
+    '<w:tc><w:p><w:r><w:t>Row5C1</w:t></w:r></w:p></w:tc>',
+    '<w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>Col2Merged</w:t></w:r></w:p></w:tc>',
+    '<w:tc><w:p><w:r><w:t>Row5C3</w:t></w:r></w:p></w:tc>',
+    '</w:tr>',
+    '<w:tr>',
+    '<w:tc><w:p><w:r><w:t>Row6C1</w:t></w:r></w:p></w:tc>',
+    '<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p><w:r><w:t>Col2Merged</w:t></w:r></w:p></w:tc>',
+    '<w:tc><w:p><w:r><w:t>Row6C3</w:t></w:r></w:p></w:tc>',
+    '</w:tr>',
+    '<w:tr>',
+    '<w:tc><w:p><w:r><w:t>Row7C1</w:t></w:r></w:p></w:tc>',
+    '<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p><w:r><w:t>Col2Merged</w:t></w:r></w:p></w:tc>',
+    '<w:tc><w:p><w:r><w:t>Row7C3</w:t></w:r></w:p></w:tc>',
+    '</w:tr>',
+    '</w:tbl>'
+  )
+
+  docx <- make_edge_docx(body_xml)
+  on.exit(unlink(docx, force = TRUE), add = TRUE)
+
+  res <- doc_to_html(docx)
+  tbl <- res$ast$pages[[1L]]$blocks[[1L]]
+  expect_equal(tbl$rows_count, 7L)
+  expect_equal(tbl$rows[[5L]]$cells[[2L]]$rowspan, 3L)
+  expect_equal(length(tbl$rows[[6L]]$cells), 2L)
+  expect_equal(length(tbl$rows[[7L]]$cells), 2L)
+  expect_equal(count_fixed(res$html, "Col2Merged"), 1L)
+  expect_true(grepl('rowspan="3"', res$html, fixed = TRUE))
+})

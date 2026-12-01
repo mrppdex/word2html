@@ -1568,21 +1568,29 @@ rtf_render_table_rows <- function(rows, ctx, page_num = 1L, total_pages = 1L) {
   # Resolve vertical merges (\clvmgf / \clvmrg)
   # Also handles RTF writers (e.g. SAS/reporting tools) that omit \clvmgf on the first row
   # and only emit \clvmrg on continuation rows, and propagates bottom border from last merged cell.
+  row_in_thead <- logical(n_rows)
+  in_th <- TRUE
+  for (r in seq_len(n_rows)) {
+    if (!isTRUE(norm_rows[[r]]$row_def$is_header)) in_th <- FALSE
+    row_in_thead[r] <- in_th
+  }
+
   active_vmerge <- vector("list", max_cols + 2L)
   prev_row_cell <- vector("list", max_cols + 2L)
   for (r in seq_len(n_rows)) {
-    rd <- norm_rows[[r]]$row_def
-    row_is_hdr <- isTRUE(rd$is_header)
+    row_is_hdr <- row_in_thead[r]
     cur_row_map <- vector("list", max_cols + 2L)
+    visited_cols <- logical(max_cols)
     for (ci in seq_along(norm_rows[[r]]$cells)) {
       cell <- norm_rows[[r]]$cells[[ci]]
       if (isTRUE(cell$skip)) next
       c_idx <- cell$col_start
       c_end <- min(max_cols, cell$col_end)
-      if (is.na(c_idx) || c_idx < 1L || c_idx > length(active_vmerge)) next
+      if (is.na(c_idx) || c_idx < 1L || c_idx > max_cols) next
+      visited_cols[seq.int(c_idx, c_end)] <- TRUE
       if (isTRUE(cell$def$vmgf)) {
         for (cc in seq.int(c_idx, c_end)) {
-          active_vmerge[[cc]] <- NULL
+          active_vmerge[cc] <- list(NULL)
         }
         owner <- list(row = r, cell_idx = ci, col_end = c_end, is_header = row_is_hdr)
         active_vmerge[[c_idx]] <- owner
@@ -1605,7 +1613,9 @@ rtf_render_table_rows <- function(rows, ctx, page_num = 1L, total_pages = 1L) {
           if (!is.null(cell$def$borders$bottom)) {
             norm_rows[[owner$row]]$cells[[owner$cell_idx]]$def$borders$bottom <- cell$def$borders$bottom
           }
-          for (cc in seq.int(c_idx, min(max_cols, owner$col_end))) {
+          owner_end <- min(max_cols, owner$col_end)
+          visited_cols[seq.int(c_idx, max(c_end, owner_end))] <- TRUE
+          for (cc in seq.int(c_idx, owner_end)) {
             cur_row_map[[cc]] <- owner
           }
         } else {
@@ -1613,10 +1623,13 @@ rtf_render_table_rows <- function(rows, ctx, page_num = 1L, total_pages = 1L) {
         }
       } else {
         for (cc in seq.int(c_idx, c_end)) {
-          active_vmerge[[cc]] <- NULL
+          active_vmerge[cc] <- list(NULL)
           cur_row_map[[cc]] <- list(row = r, cell_idx = ci, col_end = c_end, is_header = row_is_hdr)
         }
       }
+    }
+    for (k in seq_len(max_cols)) {
+      if (!visited_cols[k]) active_vmerge[k] <- list(NULL)
     }
     prev_row_cell <- cur_row_map
   }

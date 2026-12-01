@@ -232,3 +232,68 @@ test_that("RTF honors Word swapped \\clpadt/\\clpadl padding, direct overrides b
   expect_true(grepl("color: #FFFFFF[^>]*>WhiteStyled", res$html))
   expect_true(grepl("color: #FFFFFF[^>]*>DirectWhiteBeforeStyle", res$html))
 })
+
+test_that("SAS ODS RTF vertical merges collapse after preceding title and \\trhdr rows", {
+  make_group <- function(label) {
+    statuses <- c("TE ADA+", "TE ADA-", "Inconclusive", "N/E")
+    rows <- character(length(statuses))
+    for (i in seq_along(statuses)) {
+      vtag <- if (i == 1L) "\\clvmgf" else "\\clvmrg"
+      rows[i] <- paste0(
+        "\\trowd\\trkeep\\trql\\trgaph0",
+        "\\pard\\plain\\intbl\\keepn\\sb0\\sa0\\fs16\\cf1\\ql\\f1{", label, "\\cell}",
+        "\\cltxlrtb\\clvertalt", vtag, "\\clpadt40\\clpadft3\\cellx5740",
+        "\\pard\\plain\\intbl\\keepn\\sb0\\sa0\\fs16\\cf1\\ql\\f1{", statuses[i], "\\cell}",
+        "\\cltxlrtb\\clvertalt\\clpadt40\\clpadft3\\cellx8898",
+        "\\pard\\plain\\intbl\\keepn\\sb0\\sa0\\fs16\\cf1\\qc\\f1{10\\cell}",
+        "\\cltxlrtb\\clvertalt\\clpadt40\\clpadft3\\cellx10045",
+        "\\pard\\plain\\intbl\\keepn\\sb0\\sa0\\fs16\\cf1\\qc\\f1{1\\cell}",
+        "\\cltxlrtb\\clvertalt\\clpadt40\\clpadft3\\cellx11192",
+        "\\pard\\plain\\intbl\\keepn\\sb0\\sa0\\fs16\\cf1\\qc\\f1{(10)\\cell}",
+        "\\cltxlrtb\\clvertalt\\clpadt40\\clpadft3\\cellx12914{\\row}"
+      )
+    }
+    paste(rows, collapse = "")
+  }
+
+  rtf <- paste0(
+    "{\\rtf1\\ansi\\deff0",
+    "{\\fonttbl{\\f0\\fmodern Courier New;}{\\f1\\fmodern Courier New;}}",
+    "{\\colortbl;\\red0\\green0\\blue0;}",
+    "\\landscape\\paperw15840\\paperh12240\\margl1440\\margr1440\\margt1440\\margb1440",
+    "\\trowd\\trkeep\\trql\\trgaph0\\pard\\plain\\intbl\\sb0\\sa0\\fs16\\cf1\\ql\\f1{Title 1\\cell}\\cltxlrtb\\clvertalt\\cellx12960{\\row}",
+    "\\trowd\\trkeep\\trql\\trgaph0\\pard\\plain\\intbl\\keepn\\sb0\\sa0\\fs16\\cf1\\ql\\f1{Title 2\\cell}\\cltxlrtb\\clvertalt\\cellx12960{\\row}",
+    "\\trowd\\trkeep\\trql\\trgaph0\\pard\\plain\\intbl\\sb0\\sa0\\fs16\\cf1\\ql\\f1{Title 3\\cell}\\cltxlrtb\\clvertalt\\cellx12960{\\row}",
+    "\\trowd\\trkeep\\trhdr\\trql\\trgaph0",
+    "\\pard\\plain\\intbl\\keepn\\sb0\\sa0\\fs16\\cf1\\qc\\f1{\\cell}\\clbrdrt\\brdrs\\brdrw20\\brdrcf1\\cltxlrtb\\clvertalb\\clpadt40\\clpadft3\\cellx8898",
+    "\\pard\\plain\\intbl\\keepn\\sb0\\sa0\\fs16\\cf1\\qc\\f1{{TZP MTD}{\\line}(N=108)\\cell}\\clbrdrt\\brdrs\\brdrw20\\brdrcf1\\clbrdrb\\brdrs\\brdrw19\\brdrcf0\\cltxlrtb\\clvertalb\\clpadt40\\clpadft3\\cellx12914{\\row}",
+    "\\trowd\\trkeep\\trhdr\\trql\\trgaph0",
+    "\\pard\\plain\\intbl\\keepn\\sb0\\sa0\\fs16\\cf1\\ql\\f1{Event\\cell}\\cltxlrtb\\clvertalb\\clpadt40\\clpadft3\\cellx5740",
+    "\\pard\\plain\\intbl\\keepn\\sb0\\sa0\\fs16\\cf1\\ql\\f1{Status\\cell}\\cltxlrtb\\clvertalb\\clpadt40\\clpadft3\\cellx8898",
+    "\\pard\\plain\\intbl\\keepn\\sb0\\sa0\\fs16\\cf1\\qc\\f1{M\\cell}\\cltxlrtb\\clvertalb\\clpadt40\\clpadft3\\cellx10045",
+    "\\pard\\plain\\intbl\\keepn\\sb0\\sa0\\fs16\\cf1\\qc\\f1{m\\cell}\\cltxlrtb\\clvertalb\\clpadt40\\clpadft3\\cellx11192",
+    "\\pard\\plain\\intbl\\keepn\\sb0\\sa0\\fs16\\cf1\\qc\\f1{(%)\\cell}\\cltxlrtb\\clvertalb\\clpadt40\\clpadft3\\cellx12914{\\row}",
+    make_group("GroupAlpha"),
+    make_group("GroupBeta"),
+    "}"
+  )
+
+  tf <- tempfile(fileext = ".rtf")
+  on.exit(unlink(tf, force = TRUE), add = TRUE)
+  writeBin(charToRaw(enc2utf8(rtf)), tf)
+
+  res <- doc_to_html(tf)
+  expect_equal(res$meta$tables_count, 1L)
+  tbl <- res$ast$pages[[1L]]$blocks[[1L]]
+  expect_equal(tbl$rows_count, 13L)
+
+  expect_equal(tbl$rows[[6L]]$cells[[1L]]$rowspan, 4L)
+  for (r in 7:9) expect_equal(length(tbl$rows[[r]]$cells), 4L)
+
+  expect_equal(tbl$rows[[10L]]$cells[[1L]]$rowspan, 4L)
+  for (r in 11:13) expect_equal(length(tbl$rows[[r]]$cells), 4L)
+
+  expect_equal(length(gregexpr("GroupAlpha", res$html, fixed = TRUE)[[1L]]), 1L)
+  expect_equal(length(gregexpr("GroupBeta", res$html, fixed = TRUE)[[1L]]), 1L)
+  expect_true(grepl('rowspan="4"', res$html, fixed = TRUE))
+})

@@ -2885,14 +2885,14 @@ docx_render_table <- function(tbl_node, ctx, rels, page_num = 1L, total_pages = 
           }
           rows_data[[r]]$cells[[ci]]$skip <- TRUE
         } else {
-          for (k in span_cols) active_vmerge[[k]] <- NULL
+          for (k in span_cols) active_vmerge[k] <- list(NULL)
         }
       } else {
-        for (k in span_cols) active_vmerge[[k]] <- NULL
+        for (k in span_cols) active_vmerge[k] <- list(NULL)
       }
     }
     for (k in seq_len(n_grid)) {
-      if (!visited_cols[k]) active_vmerge[[k]] <- NULL
+      if (!visited_cols[k]) active_vmerge[k] <- list(NULL)
     }
   }
 
