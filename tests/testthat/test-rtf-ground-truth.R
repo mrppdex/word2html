@@ -188,3 +188,47 @@ test_that("RTF grouped-column vertical merges collapse repeated labels (with or 
   expect_false(grepl("HIDDEN_TEXT", p_ast$text, fixed = TRUE))
   expect_true(grepl("VISIBLE_OVERRIDE", p_ast$text, fixed = TRUE))
 })
+
+test_that("RTF honors Word swapped \\clpadt/\\clpadl padding, direct overrides before \\sN, \\csN styles, and hidden inter-row anchors", {
+  rtf <- paste0(
+    "{\\rtf1\\ansi\\deff0\n",
+    "{\\fonttbl{\\f0\\fmodern\\fprq1 Courier New;}}\n",
+    "{\\colortbl;\\red0\\green0\\blue0;\\red255\\green255\\blue255;}\n",
+    "{\\stylesheet\n",
+    "  {\\s0\\f0\\fs18\\cf1 Normal;}\n",
+    "  {\\s15\\sbasedon0\\f0\\fs18\\cf1 TableCell;}\n",
+    "  {\\*\\cs16\\cf2 WhiteCharStyle;}\n",
+    "}\n",
+    # Row 1: \clpadt360\clpadft3 -> left: 18pt, top: 0pt; \clpadl120\clpadfl3 -> top: 6pt
+    "\\trowd\\trgaph0\\clvmgf\\clpadt360\\clpadft3\\clpadl120\\clpadfl3\\cellx3600\\cellx7200\n",
+    "\\pard\\intbl\\s15 GroupLabel\\cell\\pard\\intbl\\s15 Row1Val\\cell\\row\n",
+    # Hidden anchor paragraph between table rows must NOT split table or break \clvmrg
+    "\\pard{\\v IDX_ANCHOR}\\par\n",
+    # Row 2: \clpadt720\clpadft3 -> left: 36pt; \clvmrg collapses GroupLabel; \cf2 before \s15 stays white (#FFFFFF)
+    "\\trowd\\trgaph0\\clvmrg\\clpadt720\\clpadft3\\cellx3600\\cellx7200\n",
+    "\\pard\\intbl\\cf2\\s15 GroupLabel\\cell\\pard\\intbl\\s15 {\\cs16 WhiteStyled}\\cell\\row\n",
+    # Standalone paragraph verifying \cf2 before \s15 stays #FFFFFF
+    "\\pard\\cf2\\s15 DirectWhiteBeforeStyle\\par\n",
+    "}"
+  )
+  tf <- tempfile(fileext = ".rtf")
+  on.exit(unlink(tf, force = TRUE), add = TRUE)
+  writeBin(charToRaw(enc2utf8(rtf)), tf)
+
+  res <- doc_to_html(tf)
+
+  # 1. Word swapped \clpadt/\clpadl: \clpadt360 -> padding-left: 18pt, \clpadl120 -> padding-top: 6pt
+  expect_true(grepl("padding-top: 6pt; padding-right: 0pt; padding-bottom: 0pt; padding-left: 18pt", res$html, fixed = TRUE))
+
+  # 2. Hidden inter-row anchor did NOT split the table & \clvmrg collapsed GroupLabel
+  expect_equal(res$meta$tables_count, 1L)
+  tbl <- res$ast$pages[[1L]]$blocks[[1L]]
+  expect_equal(tbl$rows_count, 2L)
+  expect_equal(tbl$rows[[1L]]$cells[[1L]]$rowspan, 2L)
+  expect_equal(length(tbl$rows[[2L]]$cells), 1L)
+  expect_equal(length(gregexpr("GroupLabel", res$html, fixed = TRUE)[[1L]]), 1L)
+
+  # 3. Direct \cf2 before \s15 and \cs16 character style both produce color: #FFFFFF
+  expect_true(grepl("color: #FFFFFF[^>]*>WhiteStyled", res$html))
+  expect_true(grepl("color: #FFFFFF[^>]*>DirectWhiteBeforeStyle", res$html))
+})

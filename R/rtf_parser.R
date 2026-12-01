@@ -431,11 +431,13 @@ rtf_parse_colortbl <- function(grp) {
 #' @noRd
 rtf_parse_stylesheet <- function(grp, codepage = 1252L) {
   raw_styles <- list()
+  char_styles <- list()
   if (is.null(grp) || !identical(grp$type, "group")) return(raw_styles)
 
   for (ch in grp$children) {
     if (!identical(ch$type, "group")) next
     sid <- "0"
+    cs_id <- NULL
     has_para_id <- FALSE
     is_non_para <- FALSE
     outline_lvl <- NULL
@@ -453,7 +455,10 @@ rtf_parse_stylesheet <- function(grp, codepage = 1252L) {
         if (w == "s" && hp) {
           sid <- as.character(p)
           has_para_id <- TRUE
-        } else if (w %in% c("cs", "ds", "ts") && hp) {
+        } else if (w == "cs" && hp) {
+          is_non_para <- TRUE
+          cs_id <- as.character(p)
+        } else if (w %in% c("ds", "ts") && hp) {
           is_non_para <- TRUE
         } else if (w == "sbasedon" && hp) {
           based_on <- as.character(p)
@@ -509,14 +514,19 @@ rtf_parse_stylesheet <- function(grp, codepage = 1252L) {
       }
     }
 
-    # Skip character/section/table style entries (\*\csN, \*\tsN, \*\dsN) so they never clobber \s0
-    if (is_non_para && !has_para_id) next
+    nm <- trimws(sub(";.*$", "", paste0(nm_parts, collapse = "")))
+    # Store character styles (\*\csN) separately so they never clobber \s0
+    if (is_non_para && !has_para_id) {
+      if (!is.null(cs_id)) {
+        char_styles[[cs_id]] <- list(id = cs_id, name = nm, cpr = raw_cpr)
+      }
+      next
+    }
     # If style sets \sl without explicit \slmult, RTF 1.9 defaults \slmult to 0 (twips)
     if (!is.null(raw_ppr$line_val) && is.null(raw_ppr$line_mult)) {
       raw_ppr$line_mult <- 0L
     }
 
-    nm <- trimws(sub(";.*$", "", paste0(nm_parts, collapse = "")))
     raw_styles[[sid]] <- list(
       id          = sid,
       name        = nm,
@@ -565,6 +575,7 @@ rtf_parse_stylesheet <- function(grp, codepage = 1252L) {
   for (sid in names(raw_styles)) {
     styles[[sid]] <- resolve_style(sid)
   }
+  attr(styles, "char_styles") <- char_styles
   styles
 }
 
@@ -2011,6 +2022,17 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
     if (!has_content && !force) return(invisible(NULL))
 
     d <- effective_depth()
+    # Hidden (\v) anchor/TOC paragraphs between table rows must not split an open table
+    if (d == 0L && length(state$tbl_frames[[1L]]$rows) > 0L &&
+        is.null(state$cur_list_marker) && length(state$cur_runs) > 0L) {
+      all_vanish <- all(vapply(state$cur_runs, function(rn) {
+        identical(rn$kind, "text") && isTRUE(rn$rpr$vanish)
+      }, logical(1L)))
+      if (isTRUE(all_vanish)) {
+        state$cur_runs <- list()
+        return(invisible(NULL))
+      }
+    }
     flush_tables_down_to(d)
 
     pobj <- list(
@@ -2458,6 +2480,7 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
           state$pstate <- rtf_default_para_state()
           state$pstate_explicit <- character(0L)
           state$style_cpr <- NULL
+          cs$explicit <- character(0L)
           state$just_emitted_block <- FALSE
           active_bdr_target <- "para"
           next
@@ -2495,7 +2518,16 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
               state$pstate$outline_lvl <- st$outline_lvl
             }
             state$style_cpr <- st$cpr
-            cs$explicit <- character(0L)
+          }
+          next
+        }
+        if (w == "cs" && hp) {
+          cst <- ctx$char_styles[[as.character(p)]]
+          if (!is.null(cst) && length(cst$cpr) > 0L) {
+            for (nm in names(cst$cpr)) {
+              cs[[nm]] <- cst$cpr[[nm]]
+              cs$explicit <- unique(c(cs$explicit, nm))
+            }
           }
           next
         }
@@ -2603,13 +2635,15 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
         if (w == "clvertalt")      { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$vAlign <- "top"; next }
         if (w == "clvertalc")      { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$vAlign <- "middle"; next }
         if (w == "clvertalb")      { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$vAlign <- "bottom"; next }
-        if (w == "clpadt" && hp)   { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad$top    <- p / 20; next }
+        # Microsoft Word & SAS ODS RTF write \clpadt (top) and \clpadl (left) swapped
+        # (matching LibreOffice writerfilter tdf#123109: "Top and left is swapped, that's what Word does").
+        if (w == "clpadt" && hp)   { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad$left   <- p / 20; next }
         if (w == "clpadb" && hp)   { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad$bottom <- p / 20; next }
-        if (w == "clpadl" && hp)   { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad$left   <- p / 20; next }
+        if (w == "clpadl" && hp)   { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad$top    <- p / 20; next }
         if (w == "clpadr" && hp)   { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad$right  <- p / 20; next }
-        if (w == "clpadft" && hp)  { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad_unit$top    <- p; next }
+        if (w == "clpadft" && hp)  { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad_unit$left   <- p; next }
         if (w == "clpadfb" && hp)  { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad_unit$bottom <- p; next }
-        if (w == "clpadfl" && hp)  { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad_unit$left   <- p; next }
+        if (w == "clpadfl" && hp)  { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad_unit$top    <- p; next }
         if (w == "clpadfr" && hp)  { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$pad_unit$right  <- p; next }
         if (w == "clmgf")          { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$mgf <- TRUE; next }
         if (w == "clmrg")          { d_rd <- state$active_rowdef_depth; ensure_frame(d_rd); state$tbl_frames[[d_rd]]$row_def$cur_cell$mrg <- TRUE; next }
@@ -2781,6 +2815,7 @@ rtf_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
   ctx$fonttbl_mono   <- list()
   ctx$colortbl       <- list()
   ctx$stylesheet     <- list()
+  ctx$char_styles    <- list()
   ctx$listtable      <- list()
   ctx$listoverrides  <- list()
   ctx$list_counters  <- list()
@@ -2822,7 +2857,10 @@ rtf_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
         ctx$fonttbl_mono <- attr(ctx$fonttbl, "mono") %||% list()
       }
       if (identical(d, "colortbl"))          ctx$colortbl      <- rtf_parse_colortbl(ch)
-      if (identical(d, "stylesheet"))        ctx$stylesheet    <- rtf_parse_stylesheet(ch, ctx$codepage)
+      if (identical(d, "stylesheet")) {
+        ctx$stylesheet  <- rtf_parse_stylesheet(ch, ctx$codepage)
+        ctx$char_styles <- attr(ctx$stylesheet, "char_styles") %||% list()
+      }
       if (identical(d, "listtable"))         ctx$listtable     <- rtf_parse_listtable(ch, ctx$codepage)
       if (identical(d, "listoverridetable")) ctx$listoverrides <- rtf_parse_listoverrides(ch)
       if (identical(d, "info"))              ctx$info          <- rtf_parse_info(ch, ctx$codepage)
