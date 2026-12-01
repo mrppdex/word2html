@@ -751,6 +751,7 @@ docx_parse_sectpr <- function(sect_node, theme) {
     width_pt        = 612,
     height_pt       = 792,
     orientation     = "portrait",
+    has_explicit_pgsz = FALSE,
     margin_top_pt   = 72,
     margin_right_pt = 72,
     margin_bottom_pt = 72,
@@ -776,16 +777,21 @@ docx_parse_sectpr <- function(sect_node, theme) {
 
   pgsz <- xml_child(sect_node, local = "pgSz")
   if (!is.null(pgsz)) {
+    sec$has_explicit_pgsz <- TRUE
     w <- twips_to_pt(xml_attr(pgsz, "w:w"))
     h <- twips_to_pt(xml_attr(pgsz, "w:h"))
-    orient <- tolower(xml_attr(pgsz, "w:orient", "portrait"))
+    orient_attr <- xml_attr(pgsz, "w:orient")
     if (!is.null(w)) sec$width_pt <- w
     if (!is.null(h)) sec$height_pt <- h
-    sec$orientation <- orient
-    if (orient == "landscape" && sec$width_pt < sec$height_pt) {
-      tmp <- sec$width_pt
-      sec$width_pt <- sec$height_pt
-      sec$height_pt <- tmp
+    if (!is.null(orient_attr) && nzchar(orient_attr)) {
+      sec$orientation <- tolower(orient_attr)
+      if (sec$orientation == "landscape" && sec$width_pt < sec$height_pt) {
+        tmp <- sec$width_pt
+        sec$width_pt <- sec$height_pt
+        sec$height_pt <- tmp
+      }
+    } else {
+      sec$orientation <- if (sec$width_pt > sec$height_pt) "landscape" else "portrait"
     }
   }
 
@@ -1736,6 +1742,119 @@ docx_resolve_media_data_uri <- function(target, target_mode = "", ctx) {
   }, error = function(e) "")
 }
 
+#' Extract inner HTML of each .word2html-page-body from a rendered word2html_result
+#' @noRd
+docx_extract_page_bodies <- function(body_html) {
+  if (is.null(body_html) || !nzchar(body_html)) return(character(0L))
+  parts <- strsplit(body_html, '<div class="word2html-page-body"', fixed = TRUE)[[1L]]
+  if (length(parts) <= 1L) return(body_html)
+  out <- character(0L)
+  for (i in 2:length(parts)) {
+    gt <- regexpr(">", parts[i], fixed = TRUE)[1L]
+    if (gt == -1L) next
+    rest <- substr(parts[i], gt + 1L, nchar(parts[i]))
+    # Strip trailing </div><footer...></section> or </div></section>
+    end_pos <- regexpr('</div>\\s*(?:<footer class="word2html-page-footer"|</section>)', rest, perl = TRUE)[1L]
+    if (end_pos > 0L) {
+      out <- c(out, substr(rest, 1L, end_pos - 1L))
+    } else {
+      out <- c(out, rest)
+    }
+  }
+  if (length(out) == 0L) body_html else out
+}
+
+#' Resolve and render an OOXML <w:altChunk r:id="..."/> (embedded RTF, DOCX, or HTML)
+#' @noRd
+docx_render_altchunk <- function(alt_node, ctx, rels) {
+  empty <- list(pages_html = character(0L), inline_html = "", page_size_pt = NULL, margins_pt = NULL)
+  if (is.null(alt_node) || is.null(rels)) return(empty)
+  depth <- getOption("word2html.altchunk_depth", 0L)
+  if (depth >= 4L) return(empty)
+  options(word2html.altchunk_depth = depth + 1L)
+  on.exit(options(word2html.altchunk_depth = depth), add = TRUE)
+
+  rid <- xml_attr(alt_node, "r:id")
+  if (is.null(rid) || is.null(rels[[rid]])) return(empty)
+  target <- rels[[rid]]$target
+  if (is.null(target) || !nzchar(target)) return(empty)
+  if (identical(tolower(rels[[rid]]$target_mode %||% ""), "external")) return(empty)
+
+  clean_t <- sub("^/+", "", gsub("\\\\", "/", target))
+  decoded_t <- tryCatch(utils::URLdecode(clean_t), error = function(e) clean_t)
+  cands <- character(0L)
+  for (tv in unique(c(clean_t, decoded_t))) {
+    cands <- c(
+      cands,
+      file.path(ctx$word_dir, sub("^word/", "", tv)),
+      file.path(ctx$word_dir, sub("^\\.\\./", "", tv)),
+      file.path(ctx$unzip_dir, tv)
+    )
+  }
+  chunk_path <- NULL
+  for (cand in cands) {
+    p <- normalizePath(cand, mustWork = FALSE)
+    if (file.exists(p) && !isTRUE(file.info(p)$isdir)) {
+      chunk_path <- p
+      break
+    }
+  }
+  if (is.null(chunk_path)) return(empty)
+
+  hdr <- readBin(chunk_path, what = "raw", n = 32L)
+  ext <- tolower(tools::file_ext(chunk_path))
+  is_zip <- length(hdr) >= 4L &&
+    (identical(hdr[1L:4L], as.raw(c(0x50, 0x4B, 0x03, 0x04))) ||
+     identical(hdr[1L:4L], as.raw(c(0x50, 0x4B, 0x05, 0x06))))
+  is_rtf <- !is_zip && (ext == "rtf" || (length(hdr) >= 5L && grepl("\\{\\\\rtf", rawToChar(hdr[hdr != as.raw(0L)]), useBytes = TRUE)))
+
+  if (is_rtf || is_zip || ext == "docx") {
+    res <- tryCatch({
+      if (is_rtf) {
+        rtf_to_html(chunk_path, standalone = FALSE, embed_css = FALSE, page_view = TRUE)
+      } else {
+        docx_to_html(chunk_path, standalone = FALSE, embed_css = FALSE, page_view = TRUE)
+      }
+    }, error = function(e) NULL)
+    if (is.null(res)) return(empty)
+
+    for (fn in (res$meta$fonts_used %||% character(0L))) {
+      ctx$fonts_used[[fn]] <- TRUE
+    }
+    ctx$paragraphs_count <- ctx$paragraphs_count + as.integer(res$meta$paragraphs_count %||% 0L)
+    ctx$tables_count     <- ctx$tables_count + as.integer(res$meta$tables_count %||% 0L)
+    if (length(res$ast$images) > 0L) {
+      for (im in res$ast$images) {
+        ctx$images_count <- ctx$images_count + 1L
+        ctx$ast_images[[ctx$images_count]] <- im
+      }
+    } else {
+      ctx$images_count <- ctx$images_count + as.integer(res$meta$images_count %||% 0L)
+    }
+    pgs <- docx_extract_page_bodies(res$body_html)
+    return(list(
+      pages_html   = pgs,
+      inline_html  = paste0(pgs, collapse = "\n"),
+      page_size_pt = res$meta$page_size_pt,
+      margins_pt   = res$meta$margins_pt
+    ))
+  }
+
+  # HTML/MHT/text altChunk fallback
+  if (ext %in% c("html", "htm", "xhtml", "txt")) {
+    raw_txt <- tryCatch(paste(readLines(chunk_path, warn = FALSE, encoding = "UTF-8"), collapse = "\n"), error = function(e) "")
+    if (!nzchar(raw_txt)) return(empty)
+    raw_txt <- gsub("(?is)<script[^>]*>.*?</script>", "", raw_txt, perl = TRUE)
+    raw_txt <- gsub("(?is)<style[^>]*>.*?</style>", "", raw_txt, perl = TRUE)
+    bm <- regexec("(?is)<body[^>]*>(.*)</body>", raw_txt, perl = TRUE)
+    brm <- regmatches(raw_txt, bm)[[1L]]
+    inner <- if (length(brm) >= 2L) brm[2L] else raw_txt
+    return(list(pages_html = inner, inline_html = inner, page_size_pt = NULL, margins_pt = NULL))
+  }
+
+  empty
+}
+
 #' Parse a VML inline style="..." attribute into a named character vector
 #' @noRd
 docx_parse_vml_style <- function(style_str) {
@@ -1805,7 +1924,7 @@ docx_render_txbx_content <- function(txbx_node, ctx, rels, page_num = 1L, total_
   if (length(blks) == 0L) return("")
   # Filter out completely deleted paragraphs
   keep <- vapply(blks, function(b) {
-    if (identical(b$local, "p")) !docx_para_is_deleted(b) else (b$local %in% c("tbl", "oMathPara"))
+    if (identical(b$local, "p")) !docx_para_is_deleted(b) else (b$local %in% c("tbl", "oMathPara", "altChunk"))
   }, logical(1L))
   blks <- blks[keep]
   n_b <- length(blks)
@@ -1839,6 +1958,8 @@ docx_render_txbx_content <- function(txbx_node, ctx, rels, page_num = 1L, total_
       out <- c(out, docx_render_table(blk, ctx, rels, page_num = page_num, total_pages = total_pages)$html)
     } else if (blk$local == "oMathPara") {
       out <- c(out, docx_render_omml(blk, ctx, is_para = TRUE))
+    } else if (blk$local == "altChunk") {
+      out <- c(out, docx_render_altchunk(blk, ctx, rels)$inline_html)
     }
   }
   paste0(out, collapse = "")
@@ -1932,7 +2053,24 @@ docx_anchor_layout <- function(anchor, w_pt = NULL, is_textbox = FALSE) {
 #' Render an OOXML <w:drawing> (inline/anchored image OR DrawingML textbox wps:txbx)
 #' @noRd
 docx_render_drawing <- function(drawing_node, ctx, rels, page_num = 1L, total_pages = 1L) {
-  blip <- xml_find_first(drawing_node, local = "blip")
+  blips <- xml_find_all(drawing_node, local = "blip")
+  blip <- NULL
+  if (length(blips) > 0L) {
+    blip <- blips[[1L]]
+    if (length(blips) > 1L) {
+      web_exts <- c("png", "jpg", "jpeg", "gif", "webp", "bmp", "svg")
+      for (bp in blips) {
+        b_rid <- xml_attr(bp, "r:embed") %||% xml_attr(bp, "r:link")
+        if (!is.null(b_rid) && !is.null(rels[[b_rid]])) {
+          b_ext <- tolower(tools::file_ext(rels[[b_rid]]$target %||% ""))
+          if (b_ext %in% web_exts) {
+            blip <- bp
+            break
+          }
+        }
+      }
+    }
+  }
   ext  <- xml_find_first(drawing_node, local = "extent")
   if (is.null(ext)) {
     xfrm <- xml_find_first(drawing_node, local = "xfrm")
@@ -3151,7 +3289,7 @@ docx_render_table <- function(tbl_node, ctx, rels, page_num = 1L, total_pages = 
 
       raw_cell_els <- docx_unwrap_nodes(cell$node$children)
       keep_cel <- vapply(raw_cell_els, function(b) {
-        if (identical(b$local, "p")) !docx_para_is_deleted(b) else (b$local %in% c("tbl", "oMathPara"))
+        if (identical(b$local, "p")) !docx_para_is_deleted(b) else (b$local %in% c("tbl", "oMathPara", "altChunk"))
       }, logical(1L))
       cell_els <- raw_cell_els[keep_cel]
       n_cel <- length(cell_els)
@@ -3185,6 +3323,8 @@ docx_render_table <- function(tbl_node, ctx, rels, page_num = 1L, total_pages = 
         } else if (cch$local == "oMathPara") {
           cell_inner <- c(cell_inner, docx_render_omml(cch, ctx, is_para = TRUE))
           cell_texts <- c(cell_texts, docx_omml_plain_text(cch))
+        } else if (cch$local == "altChunk") {
+          cell_inner <- c(cell_inner, docx_render_altchunk(cch, ctx, rels)$inline_html)
         }
       }
 
@@ -3836,7 +3976,7 @@ docx_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
         )
         cur_blocks <- list()
       }
-    } else if (ch$local %in% c("tbl", "oMathPara")) {
+    } else if (ch$local %in% c("tbl", "oMathPara", "altChunk")) {
       cur_blocks[[length(cur_blocks) + 1L]] <- ch
     }
   }
@@ -3913,8 +4053,6 @@ docx_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
     }
   }
 
-  total_pages <- length(pages_spec)
-
   # Shared mutable rendering context
   ctx <- new.env(parent = emptyenv())
   ctx$unzip_dir        <- tmp_dir
@@ -3935,6 +4073,43 @@ docx_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
   ctx$tables_count     <- 0L
   ctx$images_count     <- 0L
   ctx$ast_images       <- list()
+
+  # Pre-resolve <w:altChunk> blocks (expanding multi-page embedded RTF/DOCX chunks into pages)
+  expanded_pages <- list()
+  for (ps in pages_spec) {
+    if (length(ps$flows) == 1L && length(ps$flows[[1L]]$blocks) == 1L &&
+        identical(ps$flows[[1L]]$blocks[[1L]]$local, "altChunk")) {
+      ac <- docx_render_altchunk(ps$flows[[1L]]$blocks[[1L]], ctx, doc_rels)
+      sp_eff <- ps$sectPr
+      if (!isTRUE(sp_eff$has_explicit_pgsz) && !is.null(ac$page_size_pt)) {
+        sp_eff$width_pt    <- ac$page_size_pt$width %||% sp_eff$width_pt
+        sp_eff$height_pt   <- ac$page_size_pt$height %||% sp_eff$height_pt
+        sp_eff$orientation <- ac$page_size_pt$orientation %||% sp_eff$orientation
+        if (!is.null(ac$margins_pt)) {
+          sp_eff$margin_top_pt    <- ac$margins_pt$top %||% sp_eff$margin_top_pt
+          sp_eff$margin_right_pt  <- ac$margins_pt$right %||% sp_eff$margin_right_pt
+          sp_eff$margin_bottom_pt <- ac$margins_pt$bottom %||% sp_eff$margin_bottom_pt
+          sp_eff$margin_left_pt   <- ac$margins_pt$left %||% sp_eff$margin_left_pt
+        }
+      }
+      pg_list <- if (length(ac$pages_html) > 0L) ac$pages_html else ac$inline_html
+      for (pg_h in pg_list) {
+        expanded_pages[[length(expanded_pages) + 1L]] <- list(
+          section_idx = ps$section_idx,
+          sectPr      = sp_eff,
+          flows       = list(list(
+            section_idx = ps$section_idx,
+            sectPr      = sp_eff,
+            blocks      = list(list(local = "altChunk_html", html = pg_h))
+          ))
+        )
+      }
+    } else {
+      expanded_pages[[length(expanded_pages) + 1L]] <- ps
+    }
+  }
+  pages_spec <- expanded_pages
+  total_pages <- length(pages_spec)
 
   # Render every page
   page_htmls <- character(total_pages)
@@ -3982,6 +4157,13 @@ docx_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
           m_html <- docx_render_omml(blk, ctx, is_para = TRUE)
           fl_block_htmls <- c(fl_block_htmls, m_html)
           ast_blocks[[length(ast_blocks) + 1L]] <- list(type = "math", text = docx_omml_plain_text(blk))
+        } else if (blk$local == "altChunk_html") {
+          fl_block_htmls <- c(fl_block_htmls, blk$html %||% "")
+          ast_blocks[[length(ast_blocks) + 1L]] <- list(type = "altchunk", text = "")
+        } else if (blk$local == "altChunk") {
+          ac <- docx_render_altchunk(blk, ctx, doc_rels)
+          fl_block_htmls <- c(fl_block_htmls, ac$inline_html)
+          ast_blocks[[length(ast_blocks) + 1L]] <- list(type = "altchunk", text = "")
         }
       }
       fl_props <- list()

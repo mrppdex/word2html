@@ -717,14 +717,14 @@ rtf_parse_pict <- function(grp, ctx, fallback_w_pt = NULL, fallback_h_pt = NULL)
   w_pt <- if (!is.null(picwgoal) && picwgoal > 0L) {
     (picwgoal / 20) * (scalex / 100)
   } else if (!is.null(picw) && picw > 0L) {
-    (picw * 0.75) * (scalex / 100)
+    (if (picw > 2000) picw * 72 / 2540 else picw * 0.75) * (scalex / 100)
   } else {
     fallback_w_pt
   }
   h_pt <- if (!is.null(pichgoal) && pichgoal > 0L) {
     (pichgoal / 20) * (scaley / 100)
   } else if (!is.null(pich) && pich > 0L) {
-    (pich * 0.75) * (scaley / 100)
+    (if (pich > 2000) pich * 72 / 2540 else pich * 0.75) * (scaley / 100)
   } else {
     fallback_h_pt
   }
@@ -2333,31 +2333,44 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
         hp <- isTRUE(ch$has_param)
 
         # --- Document/Page geometry ---
-        if (w == "paperw" && hp && p > 0L)  { ctx$page$width_pt  <- p / 20; next }
-        if (w == "paperh" && hp && p > 0L)  { ctx$page$height_pt <- p / 20; next }
-        if (w == "margl"  && hp && p >= 0L) { ctx$page$margin_left_pt   <- p / 20; next }
-        if (w == "margr"  && hp && p >= 0L) { ctx$page$margin_right_pt  <- p / 20; next }
-        if (w == "margt"  && hp && p >= 0L) { ctx$page$margin_top_pt    <- p / 20; next }
-        if (w == "margb"  && hp && p >= 0L) { ctx$page$margin_bottom_pt <- p / 20; next }
-        if (w == "headery" && hp && p >= 0L) { ctx$page$header_pt <- p / 20; next }
-        if (w == "footery" && hp && p >= 0L) { ctx$page$footer_pt <- p / 20; next }
+        if (w == "paperw" && hp && p > 0L)  { ctx$doc_page$width_pt  <- p / 20; ctx$page$width_pt  <- p / 20; next }
+        if (w == "paperh" && hp && p > 0L)  { ctx$doc_page$height_pt <- p / 20; ctx$page$height_pt <- p / 20; next }
+        if (w == "margl"  && hp && p >= 0L) { ctx$doc_page$margin_left_pt   <- p / 20; ctx$page$margin_left_pt   <- p / 20; next }
+        if (w == "margr"  && hp && p >= 0L) { ctx$doc_page$margin_right_pt  <- p / 20; ctx$page$margin_right_pt  <- p / 20; next }
+        if (w == "margt"  && hp && p >= 0L) { ctx$doc_page$margin_top_pt    <- p / 20; ctx$page$margin_top_pt    <- p / 20; next }
+        if (w == "margb"  && hp && p >= 0L) { ctx$doc_page$margin_bottom_pt <- p / 20; ctx$page$margin_bottom_pt <- p / 20; next }
+        if (w == "headery" && hp && p >= 0L) { ctx$doc_page$header_pt <- p / 20; ctx$page$header_pt <- p / 20; next }
+        if (w == "footery" && hp && p >= 0L) { ctx$doc_page$footer_pt <- p / 20; ctx$page$footer_pt <- p / 20; next }
         if (w == "sectd") {
-          ctx$page$orientation <- "portrait"
-          ctx$page$cols <- 1L
-          ctx$page$col_space_pt <- 36
-          ctx$page$col_sep <- FALSE
-          ctx$page$title_pg <- FALSE
+          ctx$page$width_pt         <- ctx$doc_page$width_pt
+          ctx$page$height_pt        <- ctx$doc_page$height_pt
+          ctx$page$orientation      <- ctx$doc_page$orientation
+          ctx$page$margin_top_pt    <- ctx$doc_page$margin_top_pt
+          ctx$page$margin_right_pt  <- ctx$doc_page$margin_right_pt
+          ctx$page$margin_bottom_pt <- ctx$doc_page$margin_bottom_pt
+          ctx$page$margin_left_pt   <- ctx$doc_page$margin_left_pt
+          ctx$page$header_pt        <- ctx$doc_page$header_pt
+          ctx$page$footer_pt        <- ctx$doc_page$footer_pt
+          ctx$page$sxn_size_set     <- FALSE
+          ctx$page$sxn_lndscp       <- FALSE
+          ctx$page$cols             <- 1L
+          ctx$page$col_space_pt     <- 36
+          ctx$page$col_sep          <- FALSE
+          ctx$page$title_pg         <- FALSE
           next
         }
-        if (w == "landscape" || w == "lndscpsxn") {
+        if (w == "landscape") {
+          ctx$doc_page$orientation <- "landscape"
+          ctx$page$orientation     <- "landscape"
+          next
+        }
+        if (w == "lndscpsxn") {
           ctx$page$orientation <- "landscape"
-          if (ctx$page$width_pt < ctx$page$height_pt) {
-            tmp <- ctx$page$width_pt; ctx$page$width_pt <- ctx$page$height_pt; ctx$page$height_pt <- tmp
-          }
+          ctx$page$sxn_lndscp  <- TRUE
           next
         }
-        if (w == "pgwsxn" && hp && p > 0L)   { ctx$page$width_pt  <- p / 20; next }
-        if (w == "pghsxn" && hp && p > 0L)   { ctx$page$height_pt <- p / 20; next }
+        if (w == "pgwsxn" && hp && p > 0L)   { ctx$page$width_pt  <- p / 20; ctx$page$sxn_size_set <- TRUE; next }
+        if (w == "pghsxn" && hp && p > 0L)   { ctx$page$height_pt <- p / 20; ctx$page$sxn_size_set <- TRUE; next }
         if (w == "marglsxn" && hp && p >= 0L) { ctx$page$margin_left_pt   <- p / 20; next }
         if (w == "margrsxn" && hp && p >= 0L) { ctx$page$margin_right_pt  <- p / 20; next }
         if (w == "margtsxn" && hp && p >= 0L) { ctx$page$margin_top_pt    <- p / 20; next }
@@ -2840,7 +2853,7 @@ rtf_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
   ctx$tables_count     <- 0L
   ctx$images_count     <- 0L
   ctx$ast_images       <- list()
-  ctx$page <- list(
+  ctx$doc_page <- list(
     width_pt         = 612,
     height_pt        = 792,
     orientation      = "portrait",
@@ -2850,11 +2863,14 @@ rtf_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
     margin_left_pt   = 72,
     header_pt        = 36,
     footer_pt        = 36,
+    sxn_size_set     = FALSE,
+    sxn_lndscp       = FALSE,
     cols             = 1L,
     col_space_pt     = 36,
     col_sep          = FALSE,
     title_pg         = FALSE
   )
+  ctx$page <- ctx$doc_page
 
   # First pass over top-level header tokens/groups: codepage, deff, tables, headers/footers
   hdr_groups <- list()
@@ -2917,9 +2933,11 @@ rtf_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
   }
   total_pages <- length(pages_blocks)
 
-  # Helper to render header/footer RTF group
+  # Helper to render header/footer RTF group (isolate ctx$page so H/F never mutates body geometry)
   render_hf <- function(grp, pi) {
     if (is.null(grp)) return("")
+    saved_page <- ctx$page
+    on.exit({ ctx$page <- saved_page }, add = TRUE)
     hf_blocks <- rtf_eval_group_stream(grp, ctx)
     out <- character(0L)
     for (hb in hf_blocks) {
@@ -2936,8 +2954,15 @@ rtf_to_html <- function(path, standalone = TRUE, embed_css = TRUE,
 
   # Render every page
   normalize_page_geom <- function(pg) {
-    if (identical(pg$orientation, "landscape") && pg$width_pt < pg$height_pt) {
-      tmp <- pg$width_pt; pg$width_pt <- pg$height_pt; pg$height_pt <- tmp
+    if (isTRUE(pg$sxn_lndscp) || (!isTRUE(pg$sxn_size_set) && identical(pg$orientation, "landscape"))) {
+      if (pg$width_pt < pg$height_pt) {
+        tmp <- pg$width_pt; pg$width_pt <- pg$height_pt; pg$height_pt <- tmp
+      }
+      pg$orientation <- "landscape"
+    } else if (pg$width_pt > pg$height_pt) {
+      pg$orientation <- "landscape"
+    } else {
+      pg$orientation <- "portrait"
     }
     pg
   }

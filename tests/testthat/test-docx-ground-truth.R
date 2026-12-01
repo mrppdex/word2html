@@ -679,3 +679,121 @@ test_that("DOCX honors lastRenderedPageBreak (para, mid-run, and inside tbl) wit
   expect_true(grepl("ROW_P2", res_tbl$ast$pages[[2L]]$blocks[[1L]]$rows[[2L]]$cells[[1L]]$text, fixed = TRUE))
   expect_true(grepl("ROW_P3", res_tbl$ast$pages[[3L]]$blocks[[1L]]$rows[[2L]]$cells[[1L]]$text, fixed = TRUE))
 })
+
+test_that("DOCX renders <w:altChunk> (RTF table+figure and nested DOCX), implicit landscape pgSz, and apply_page_layout_override()", {
+  png_hex <- "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c4944415408d763f8cfc000000301010018dd8db00000000049454e44ae426082"
+
+  # 1. DOCX with <w:altChunk> pointing to an embedded RTF containing a table + PNG figure
+  tmp1 <- tempfile("docx_alt_rtf_")
+  dir.create(tmp1, recursive = TRUE)
+  out1 <- tempfile("docx_alt_rtf_", fileext = ".docx")
+  on.exit({ unlink(tmp1, recursive = TRUE, force = TRUE); unlink(out1, force = TRUE) }, add = TRUE)
+
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="rtf" ContentType="application/rtf"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>', file.path(tmp1, "[Content_Types].xml"))
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>', file.path(tmp1, "_rels", ".rels"))
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdChunk" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk" Target="afchunk.rtf"/>
+</Relationships>', file.path(tmp1, "word", "_rels", "document.xml.rels"))
+
+  rtf_chunk <- paste0(
+    "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}\\landscape\\paperw11906\\paperh16838",
+    "\\trowd\\cellx5000\\pard\\intbl AltChunkTableCell\\cell\\row",
+    "\\pard{\\pict\\pngblip\\picwgoal1440\\pichgoal1440 ", png_hex, "}\\par}"
+  )
+  write_utf8_file(rtf_chunk, file.path(tmp1, "word", "afchunk.rtf"))
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:altChunk r:id="rIdChunk"/>
+    <w:sectPr/>
+  </w:body>
+</w:document>', file.path(tmp1, "word", "document.xml"))
+
+  pack_docx_dir(tmp1, out1)
+  res1 <- doc_to_html(out1)
+  expect_equal(res1$meta$tables_count, 1L)
+  expect_equal(res1$meta$images_count, 1L)
+  expect_true(grepl("AltChunkTableCell", res1$html, fixed = TRUE))
+  expect_true(grepl("data:image/png;base64,", res1$html, fixed = TRUE))
+  # Inherited A4 landscape from embedded chunk when parent <w:sectPr> had no <w:pgSz>
+  expect_equal(res1$meta$page_size_pt$orientation, "landscape")
+  expect_equal(res1$meta$page_size_pt$width, 16838 / 20, tolerance = 0.05)
+
+  # 2. Nested DOCX altChunk + implicit landscape pgSz (width > height without w:orient)
+  tmp_inner <- tempfile("docx_alt_inner_")
+  dir.create(tmp_inner, recursive = TRUE)
+  out_inner <- tempfile("docx_alt_inner_", fileext = ".docx")
+  tmp2 <- tempfile("docx_alt_outer_")
+  dir.create(tmp2, recursive = TRUE)
+  out2 <- tempfile("docx_alt_outer_", fileext = ".docx")
+  on.exit({
+    unlink(c(tmp_inner, out_inner, tmp2, out2), recursive = TRUE, force = TRUE)
+  }, add = TRUE)
+
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>', file.path(tmp_inner, "[Content_Types].xml"))
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>', file.path(tmp_inner, "_rels", ".rels"))
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>NestedDocxChunkContent</w:t></w:r></w:p><w:sectPr/></w:body>
+</w:document>', file.path(tmp_inner, "word", "document.xml"))
+  pack_docx_dir(tmp_inner, out_inner)
+
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="docx" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>', file.path(tmp2, "[Content_Types].xml"))
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>', file.path(tmp2, "_rels", ".rels"))
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdDocxChunk" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk" Target="afchunk.docx"/>
+</Relationships>', file.path(tmp2, "word", "_rels", "document.xml.rels"))
+  file.copy(out_inner, file.path(tmp2, "word", "afchunk.docx"), overwrite = TRUE)
+  write_utf8_file('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:altChunk r:id="rIdDocxChunk"/>
+    <w:sectPr><w:pgSz w:w="16838" w:h="11906"/></w:sectPr>
+  </w:body>
+</w:document>', file.path(tmp2, "word", "document.xml"))
+  pack_docx_dir(tmp2, out2)
+
+  res2 <- doc_to_html(out2)
+  expect_true(grepl("NestedDocxChunkContent", res2$html, fixed = TRUE))
+  expect_equal(res2$meta$page_size_pt$orientation, "landscape")
+
+  # 3. apply_page_layout_override() updates meta, <section>, and @page cleanly
+  ov <- apply_page_layout_override(res2, page_size = "a4", orientation = "landscape")
+  expect_equal(ov$meta$page_size_pt$width, 841.89, tolerance = 0.01)
+  expect_equal(ov$meta$page_size_pt$height, 595.28, tolerance = 0.01)
+  expect_equal(ov$meta$page_size_pt$orientation, "landscape")
+  expect_true(grepl('data-width-pt="841.89"', ov$body_html, fixed = TRUE))
+  expect_true(grepl('data-height-pt="595.28"', ov$body_html, fixed = TRUE))
+  expect_true(grepl('data-orientation="landscape"', ov$body_html, fixed = TRUE))
+  expect_true(grepl("@page { size: 841.89pt 595.28pt; margin: 0; }", ov$css, fixed = TRUE))
+})

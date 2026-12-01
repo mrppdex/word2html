@@ -305,7 +305,17 @@
     return groupEnd;
   }
 
-  function splitTableWrapAtHeight(wrapEl, containerTop, maxBodyH) {
+  function relTop(el, ancestor) {
+    var top = 0;
+    var cur = el;
+    while (cur && cur !== ancestor) {
+      top += cur.offsetTop;
+      cur = cur.offsetParent;
+    }
+    return top;
+  }
+
+  function splitTableWrapAtHeight(wrapEl, container, maxBodyH) {
     var tbl = wrapEl.querySelector(":scope > table");
     if (!tbl) return null;
     var tbody = tbl.querySelector(":scope > tbody");
@@ -319,7 +329,7 @@
     while (r < trs.length) {
       var gEnd = groupEnd[r];
       var lastTr = trs[gEnd];
-      var bottom = lastTr.offsetTop + lastTr.offsetHeight + tbl.offsetTop + wrapEl.offsetTop - containerTop;
+      var bottom = relTop(lastTr, container) + lastTr.offsetHeight;
       if (bottom > maxBodyH && r > 0) {
         splitIdx = r;
         break;
@@ -345,6 +355,8 @@
 
   function paginateOverflowingPages(root) {
     if (!root) return 0;
+    var rootEl = root.querySelector(".word2html-root");
+    var docFmt = rootEl ? (rootEl.getAttribute("data-format") || "").toLowerCase() : "";
     var srcPages = Array.prototype.slice.call(root.querySelectorAll(".word2html-page[data-height-pt]"));
     if (!srcPages.length) return 0;
     var addedPages = 0;
@@ -361,7 +373,12 @@
 
       var pxPerPt = measureUnscaledPxPerPt(curPage);
       var pageHPx = pageHPt * pxPerPt;
-      if (curPage.scrollHeight <= pageHPx + 20 * pxPerPt) continue;
+      var hasImg = !!curPage.querySelector("img");
+      if (docFmt === "rtf") {
+        if (curPage.scrollHeight <= pageHPx * (hasImg ? 2.0 : 1.5)) continue;
+      } else {
+        if (curPage.scrollHeight <= pageHPx + 24 * pxPerPt) continue;
+      }
 
       var padTop = parseFloat(cs.paddingTop) || 0;
       var padBot = parseFloat(cs.paddingBottom) || 0;
@@ -373,12 +390,11 @@
         var container = getFlowContainer(curPage);
         if (!container || container.children.length === 0) break;
         var children = Array.prototype.slice.call(container.children);
-        var containerTop = container.offsetTop;
 
         var overIdx = -1;
         for (var ci = 0; ci < children.length; ci++) {
           var ch = children[ci];
-          var bottom = ch.offsetTop + ch.offsetHeight - containerTop;
+          var bottom = relTop(ch, container) + ch.offsetHeight;
           if (bottom > maxBodyH) {
             overIdx = ci;
             break;
@@ -387,11 +403,15 @@
         if (overIdx === -1) break;
 
         var overEl = children[overIdx];
+        if (docFmt !== "rtf" && overIdx > 0 && overEl.querySelector && overEl.querySelector("img") &&
+            curPage.scrollHeight <= pageHPx * 1.45) {
+          break;
+        }
         var nextWrap = null;
         if (overEl.classList.contains("word2html-table-wrap")) {
-          var remH = maxBodyH - (overEl.offsetTop - containerTop);
+          var remH = maxBodyH - relTop(overEl, container);
           if (overIdx === 0 || remH > 72) {
-            nextWrap = splitTableWrapAtHeight(overEl, containerTop, maxBodyH);
+            nextWrap = splitTableWrapAtHeight(overEl, container, maxBodyH);
           }
         }
 

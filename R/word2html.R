@@ -103,3 +103,80 @@ print.word2html_result <- function(x, ...) {
   ))
   invisible(x)
 }
+
+#' Override page size and/or orientation on a rendered word2html_result
+#'
+#' @param doc A `"word2html_result"` object returned by [doc_to_html()].
+#' @param page_size One of `"auto"`, `"a4"`, `"letter"`, or `"legal"`.
+#' @param orientation One of `"auto"`, `"portrait"`, or `"landscape"`.
+#' @return Updated `"word2html_result"` object.
+#' @export
+apply_page_layout_override <- function(doc,
+                                       page_size = c("auto", "a4", "letter", "legal"),
+                                       orientation = c("auto", "portrait", "landscape")) {
+  if (!inherits(doc, "word2html_result")) return(doc)
+  page_size <- match.arg(tolower(page_size[1L] %||% "auto"), c("auto", "a4", "letter", "legal"))
+  orientation <- match.arg(tolower(orientation[1L] %||% "auto"), c("auto", "portrait", "landscape"))
+  if (identical(page_size, "auto") && identical(orientation, "auto")) return(doc)
+
+  cur_psz <- doc$meta$page_size_pt %||% list(width = 612, height = 792, orientation = "portrait")
+  cur_w <- as.numeric(cur_psz$width %||% 612)
+  cur_h <- as.numeric(cur_psz$height %||% 792)
+  cur_ori <- tolower(cur_psz$orientation %||% (if (cur_w > cur_h) "landscape" else "portrait"))
+
+  presets <- list(
+    a4     = c(595.28, 841.89),
+    letter = c(612.00, 792.00),
+    legal  = c(612.00, 1008.00)
+  )
+  target_ori <- if (identical(orientation, "auto")) cur_ori else orientation
+  if (identical(page_size, "auto")) {
+    w_pt <- cur_w
+    h_pt <- cur_h
+  } else {
+    dims <- presets[[page_size]]
+    w_pt <- dims[1L]
+    h_pt <- dims[2L]
+  }
+  if (identical(target_ori, "landscape") && w_pt < h_pt) {
+    tmp <- w_pt; w_pt <- h_pt; h_pt <- tmp
+  } else if (identical(target_ori, "portrait") && w_pt > h_pt) {
+    tmp <- w_pt; w_pt <- h_pt; h_pt <- tmp
+  }
+
+  w_num <- fmt_num(w_pt, 2L)
+  h_num <- fmt_num(h_pt, 2L)
+  w_css <- fmt_pt(w_pt)
+  h_css <- fmt_pt(h_pt)
+
+  rewrite_page_sections <- function(html_str) {
+    if (is.null(html_str) || !nzchar(html_str)) return(html_str)
+    m <- gregexpr('<section class="word2html-page[^>]*>', html_str, perl = TRUE)
+    hits <- regmatches(html_str, m)[[1L]]
+    if (length(hits) == 0L) return(html_str)
+    repl <- vapply(hits, function(tag) {
+      t <- sub('data-width-pt="[^"]*"', paste0('data-width-pt="', w_num, '"'), tag, perl = TRUE)
+      t <- sub('data-height-pt="[^"]*"', paste0('data-height-pt="', h_num, '"'), t, perl = TRUE)
+      t <- sub('data-orientation="[^"]*"', paste0('data-orientation="', target_ori, '"'), t, perl = TRUE)
+      t <- sub('width:\\s*[^;"]+', paste0('width: ', w_css), t, perl = TRUE)
+      t <- sub('min-height:\\s*[^;"]+', paste0('min-height: ', h_css), t, perl = TRUE)
+      t
+    }, character(1L))
+    regmatches(html_str, m) <- list(repl)
+    html_str
+  }
+
+  page_rule <- paste0("@page { size: ", w_css, " ", h_css, "; margin: 0; }")
+  doc$css <- sub("@page\\s*\\{[^}]*\\}", page_rule, doc$css %||% "", perl = TRUE)
+  doc$body_html <- rewrite_page_sections(doc$body_html)
+  doc$html <- sub("@page\\s*\\{[^}]*\\}", page_rule, doc$html %||% "", perl = TRUE)
+  doc$html <- rewrite_page_sections(doc$html)
+
+  doc$meta$page_size_pt <- list(width = w_pt, height = h_pt, orientation = target_ori)
+  if (length(doc$ast$pages) > 0L) {
+    for (i in seq_along(doc$ast$pages)) {
+      doc$ast$pages[[i]]$page_size <- list(width_pt = w_pt, height_pt = h_pt, orientation = target_ori)
+    }
+  }
+  doc
+}

@@ -1284,7 +1284,12 @@ word2html_tab_layout_script <- function() {
     }
     return groupEnd;
   }
-  function splitTableWrapAtHeight(wrapEl, containerTop, maxBodyH) {
+  function relTop(el, ancestor) {
+    var top = 0, cur = el;
+    while (cur && cur !== ancestor) { top += cur.offsetTop; cur = cur.offsetParent; }
+    return top;
+  }
+  function splitTableWrapAtHeight(wrapEl, container, maxBodyH) {
     var tbl = wrapEl.querySelector(':scope > table');
     if (!tbl) return null;
     var tbody = tbl.querySelector(':scope > tbody');
@@ -1294,7 +1299,7 @@ word2html_tab_layout_script <- function() {
     var groupEnd = computeRowspanGroupEnds(trs), splitIdx = -1, r = 0;
     while (r < trs.length) {
       var gEnd = groupEnd[r], lastTr = trs[gEnd];
-      var bottom = lastTr.offsetTop + lastTr.offsetHeight + tbl.offsetTop + wrapEl.offsetTop - containerTop;
+      var bottom = relTop(lastTr, container) + lastTr.offsetHeight;
       if (bottom > maxBodyH && r > 0) { splitIdx = r; break; }
       r = gEnd + 1;
     }
@@ -1309,6 +1314,8 @@ word2html_tab_layout_script <- function() {
   }
   function paginateOverflowingPages(root) {
     if (!root) return;
+    var rootEl = root.querySelector('.word2html-root');
+    var docFmt = rootEl ? (rootEl.getAttribute('data-format') || '').toLowerCase() : '';
     var srcPages = Array.prototype.slice.call(root.querySelectorAll('.word2html-page[data-height-pt]'));
     if (!srcPages.length) return;
     var addedPages = 0;
@@ -1322,7 +1329,12 @@ word2html_tab_layout_script <- function() {
       if (!isFinite(pageHPt) || pageHPt <= 0) continue;
       var pxPerPt = measurePxPerPt(curPage);
       var pageHPx = pageHPt * pxPerPt;
-      if (curPage.scrollHeight <= pageHPx + 20 * pxPerPt) continue;
+      var hasImg = !!curPage.querySelector('img');
+      if (docFmt === 'rtf') {
+        if (curPage.scrollHeight <= pageHPx * (hasImg ? 2.0 : 1.5)) continue;
+      } else {
+        if (curPage.scrollHeight <= pageHPx + 24 * pxPerPt) continue;
+      }
       var padTop = parseFloat(cs.paddingTop) || 0, padBot = parseFloat(cs.paddingBottom) || 0;
       var maxBodyH = Math.max(120, pageHPx - padTop - padBot + 4);
       var iter = 0;
@@ -1330,16 +1342,19 @@ word2html_tab_layout_script <- function() {
         iter++;
         var container = getFlowContainer(curPage);
         if (!container || container.children.length === 0) break;
-        var children = Array.prototype.slice.call(container.children), containerTop = container.offsetTop, overIdx = -1;
+        var children = Array.prototype.slice.call(container.children), overIdx = -1;
         for (var ci = 0; ci < children.length; ci++) {
           var ch = children[ci];
-          if (ch.offsetTop + ch.offsetHeight - containerTop > maxBodyH) { overIdx = ci; break; }
+          if (relTop(ch, container) + ch.offsetHeight > maxBodyH) { overIdx = ci; break; }
         }
         if (overIdx === -1) break;
-        var overEl = children[overIdx], nextWrap = null;
+        var overEl = children[overIdx];
+        if (docFmt !== 'rtf' && overIdx > 0 && overEl.querySelector && overEl.querySelector('img') &&
+            curPage.scrollHeight <= pageHPx * 1.45) break;
+        var nextWrap = null;
         if (overEl.classList.contains('word2html-table-wrap')) {
-          var remH = maxBodyH - (overEl.offsetTop - containerTop);
-          if (overIdx === 0 || remH > 72) nextWrap = splitTableWrapAtHeight(overEl, containerTop, maxBodyH);
+          var remH = maxBodyH - relTop(overEl, container);
+          if (overIdx === 0 || remH > 72) nextWrap = splitTableWrapAtHeight(overEl, container, maxBodyH);
         }
         if (!nextWrap && overIdx === 0 && children.length <= 1) break;
         var nextObj = clonePageShell(curPage);

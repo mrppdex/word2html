@@ -994,6 +994,34 @@ ui <- page_navbar(
 
     div(class = "studio-divider"),
 
+    # Page Setup Override
+    div(
+      class = "studio-section",
+      div(
+        class = "studio-section-head",
+        tags$span("Page Setup")
+      ),
+      layout_columns(
+        col_widths = c(6, 6),
+        selectInput(
+          "override_page_size",
+          label = "Size",
+          choices = c("Auto (Doc)" = "auto", "A4" = "a4", "US Letter" = "letter", "US Legal" = "legal"),
+          selected = "auto",
+          width = "100%"
+        ),
+        selectInput(
+          "override_orientation",
+          label = "Orientation",
+          choices = c("Auto (Doc)" = "auto", "Landscape" = "landscape", "Portrait" = "portrait"),
+          selected = "auto",
+          width = "100%"
+        )
+      )
+    ),
+
+    div(class = "studio-divider"),
+
     # Open Documents Rail
     div(
       class = "studio-section",
@@ -1141,6 +1169,11 @@ server <- function(input, output, session) {
     for (nm in names(ups)) {
       docs[[nm]] <- ups[[nm]]
     }
+    psz <- input$override_page_size %||% "auto"
+    ori <- input$override_orientation %||% "auto"
+    if (!identical(psz, "auto") || !identical(ori, "auto")) {
+      docs <- lapply(docs, apply_page_layout_override, page_size = psz, orientation = ori)
+    }
     docs
   })
 
@@ -1226,6 +1259,8 @@ server <- function(input, output, session) {
     }
     viewer_mode("page")
     viewer_active(1L)
+    updateSelectInput(session, "override_page_size", selected = "auto")
+    updateSelectInput(session, "override_orientation", selected = "auto")
   })
 
   observeEvent(input$load_all_samples, {

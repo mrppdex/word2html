@@ -297,3 +297,53 @@ test_that("SAS ODS RTF vertical merges collapse after preceding title and \\trhd
   expect_equal(length(gregexpr("GroupBeta", res$html, fixed = TRUE)[[1L]]), 1L)
   expect_true(grepl('rowspan="4"', res$html, fixed = TRUE))
 })
+
+test_that("RTF preserves document-level \\landscape across \\sectd, implicit A4 landscape, \\lndscpsxn, and himetric \\picw/\\pich", {
+  # 1. \landscape\paperw11906\paperh16838 followed by \sectd -> A4 landscape (841.9 x 595.3 pt)
+  rtf1 <- paste0(
+    "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}\\landscape\\paperw11906\\paperh16838",
+    "\\sectd\\pard Page 1\\par}"
+  )
+  tf1 <- tempfile(fileext = ".rtf"); on.exit(unlink(tf1, force = TRUE), add = TRUE)
+  writeBin(charToRaw(enc2utf8(rtf1)), tf1)
+  res1 <- doc_to_html(tf1)
+  expect_equal(res1$meta$page_size_pt$orientation, "landscape")
+  expect_equal(res1$meta$page_size_pt$width, 16838 / 20, tolerance = 0.05)
+  expect_equal(res1$meta$page_size_pt$height, 11906 / 20, tolerance = 0.05)
+
+  # 2. Implicit landscape (\paperw16838\paperh11906\sectd without \landscape)
+  rtf2 <- paste0(
+    "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}\\paperw16838\\paperh11906",
+    "\\sectd\\pard A4 Landscape\\par}"
+  )
+  tf2 <- tempfile(fileext = ".rtf"); on.exit(unlink(tf2, force = TRUE), add = TRUE)
+  writeBin(charToRaw(enc2utf8(rtf2)), tf2)
+  res2 <- doc_to_html(tf2)
+  expect_equal(res2$meta$page_size_pt$orientation, "landscape")
+  expect_equal(res2$meta$page_size_pt$width, 16838 / 20, tolerance = 0.05)
+
+  # 3. Section-level \sectd\lndscpsxn\pgwsxn11906\pghsxn16838
+  rtf3 <- paste0(
+    "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}",
+    "\\sectd\\lndscpsxn\\pgwsxn11906\\pghsxn16838\\pard Section Landscape\\par}"
+  )
+  tf3 <- tempfile(fileext = ".rtf"); on.exit(unlink(tf3, force = TRUE), add = TRUE)
+  writeBin(charToRaw(enc2utf8(rtf3)), tf3)
+  res3 <- doc_to_html(tf3)
+  expect_equal(res3$meta$page_size_pt$orientation, "landscape")
+  expect_equal(res3$meta$page_size_pt$width, 16838 / 20, tolerance = 0.05)
+  expect_equal(res3$meta$page_size_pt$height, 11906 / 20, tolerance = 0.05)
+
+  # 4. Himetric \picw15240\pich10160 without \picwgoal/\pichgoal -> ~432 x 288 pt
+  png_hex <- "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c4944415408d763f8cfc000000301010018dd8db00000000049454e44ae426082"
+  rtf4 <- paste0(
+    "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}",
+    "\\pard{\\pict\\pngblip\\picw15240\\pich10160 ", png_hex, "}\\par}"
+  )
+  tf4 <- tempfile(fileext = ".rtf"); on.exit(unlink(tf4, force = TRUE), add = TRUE)
+  writeBin(charToRaw(enc2utf8(rtf4)), tf4)
+  res4 <- doc_to_html(tf4)
+  expect_equal(res4$meta$images_count, 1L)
+  expect_equal(res4$ast$images[[1L]]$width_pt, 15240 * 72 / 2540, tolerance = 0.2)
+  expect_equal(res4$ast$images[[1L]]$height_pt, 10160 * 72 / 2540, tolerance = 0.2)
+})
