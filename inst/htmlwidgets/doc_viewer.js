@@ -373,16 +373,11 @@
 
       var pxPerPt = measureUnscaledPxPerPt(curPage);
       var pageHPx = pageHPt * pxPerPt;
-      var hasImg = !!curPage.querySelector("img");
-      if (docFmt === "rtf") {
-        if (curPage.scrollHeight <= pageHPx * (hasImg ? 2.0 : 1.5)) continue;
-      } else {
-        if (curPage.scrollHeight <= pageHPx + 24 * pxPerPt) continue;
-      }
+      if (curPage.scrollHeight <= pageHPx + 24 * pxPerPt) continue;
 
       var padTop = parseFloat(cs.paddingTop) || 0;
       var padBot = parseFloat(cs.paddingBottom) || 0;
-      var maxBodyH = Math.max(120, pageHPx - padTop - padBot + 4);
+      var maxBodyH = Math.max(120, pageHPx - padTop - padBot + 12 * pxPerPt);
 
       var iter = 0;
       while (iter < 500) {
@@ -403,7 +398,7 @@
         if (overIdx === -1) break;
 
         var overEl = children[overIdx];
-        if (docFmt !== "rtf" && overIdx > 0 && overEl.querySelector && overEl.querySelector("img") &&
+        if (overIdx > 0 && overEl.querySelector && overEl.querySelector("img") &&
             curPage.scrollHeight <= pageHPx * 1.45) {
           break;
         }

@@ -1,5 +1,5 @@
 dependencies:
   - name: doc_viewer_assets
-    version: 0.3.4
+    version: 0.3.5
     src: htmlwidgets/lib
     stylesheet: doc_viewer.css

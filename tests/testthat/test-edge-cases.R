@@ -1226,3 +1226,90 @@ test_that("EMF (\\emfblip and DOCX image/emf) converts natively to SVG/BMP data 
   expect_equal(res_r$meta$images_count, 1L)
   expect_true(grepl("data:image/svg+xml;base64,", res_r$html, fixed = TRUE))
 })
+
+test_that("emf_to_svg_data_uri decodes EMF+ lines/rects/dashes and clears full-bounds EMR_EXTSELECTCLIPRGN", {
+  u32 <- function(x) {
+    v <- as.numeric(x)
+    s <- ifelse(v >= 2147483648, v - 4294967296, v)
+    writeBin(as.integer(s), raw(), size = 4L, endian = "little")
+  }
+  i32 <- function(x) writeBin(as.integer(x), raw(), size = 4L, endian = "little")
+  u16 <- function(x) writeBin(as.integer(x), raw(), size = 2L, endian = "little")
+  f32 <- function(x) writeBin(as.numeric(x), raw(), size = 4L, endian = "little")
+  emr_rec <- function(itype, payload) {
+    sz <- 8L + length(payload)
+    c(u32(itype), u32(sz), payload)
+  }
+  ep_rec <- function(rtype, rflags, rdata) {
+    sz <- 12L + length(rdata)
+    c(u16(rtype), u16(rflags), u32(sz), u32(length(rdata)), rdata)
+  }
+
+  # 1. EMF+ records inside EMR_COMMENT (70)
+  ep_hdr <- ep_rec(0x4001L, 0L, c(u32(0xDBC01002), u32(1L), f32(96), f32(96)))
+  # Pen object id=0 (otype=2 -> flags = 0x0200), custom dash [4, 2], width=2, color=#FF1F77B4
+  pen_data <- c(
+    u32(0xDBC01002), u32(0L), u32(0x0120L), u32(2L), f32(2.0),
+    u32(5L), u32(2L), f32(c(4.0, 2.0)),
+    u32(0xDBC01002), u32(0L), u32(0xFF1F77B4)
+  )
+  ep_pen <- ep_rec(0x4008L, 0x0200L, pen_data)
+  ep_rect <- ep_rec(0x400BL, 0L, c(u32(1L), f32(c(50, 20, 700, 320))))
+  ep_line <- ep_rec(0x400DL, 0L, c(u32(3L), f32(c(60, 300, 300, 200, 650, 100))))
+  ep_stream <- c(ep_hdr, ep_pen, ep_rect, ep_line)
+  rec_comment <- emr_rec(70L, c(u32(4L + length(ep_stream)), u32(0x2B464D45), ep_stream))
+
+  # 2. Small clip then full-bounds clip via EMR_EXTSELECTCLIPRGN (75)
+  make_clip_rgn <- function(l, t, r, b) {
+    rgnhdr <- c(u32(32L), u32(1L), u32(1L), u32(16L), i32(c(l, t, r, b)))
+    rgnrect <- i32(c(l, t, r, b))
+    emr_rec(75L, c(u32(48L), u32(5L), rgnhdr, rgnrect))
+  }
+  rec_clip_small <- make_clip_rgn(0L, 0L, 100L, 400L)
+  rec_clip_full  <- make_clip_rgn(0L, 0L, 800L, 400L)
+
+  # 3. GDI text after full-bounds clip restore: must NOT be clipped
+  lbl_utf16 <- unlist(lapply(utf8ToInt("Cumulative Probability"), function(cp) u16(cp)))
+  n_chars <- length(lbl_utf16) %/% 2L
+  rec_txt <- emr_rec(84L, c(
+    i32(c(0L, 0L, 800L, 400L)), u32(1L), f32(1.0), f32(1.0),
+    i32(c(15L, 200L)), u32(n_chars), u32(76L), u32(0L),
+    i32(c(0L, 0L, 0L, 0L)), u32(0L), lbl_utf16
+  ))
+
+  rec_eof <- emr_rec(14L, c(u32(0L), u32(16L), u32(20L)))
+  body <- c(rec_comment, rec_clip_small, rec_clip_full, rec_txt, rec_eof)
+  total_sz <- 88L + length(body)
+  hdr <- c(
+    u32(1L), u32(88L), i32(c(0L, 0L, 800L, 400L)), i32(c(0L, 0L, 21167L, 10583L)),
+    u32(0x464D4520), u32(0x00010000), u32(total_sz), u32(7L), u16(0L), u16(0L),
+    u32(0L), u32(88L), u32(0L), i32(c(800L, 400L)), i32(c(212L, 106L))
+  )
+  emf_raw <- c(hdr, body)
+
+  uri <- emf_to_svg_data_uri(emf_raw)
+  expect_true(is.character(uri) && startsWith(uri, "data:image/svg+xml;base64,"))
+  b64_str <- sub("^data:image/svg\\+xml;base64,", "", uri)
+  b64_decode <- function(s) {
+    tbl <- c(LETTERS, letters, as.character(0:9), "+", "/")
+    ch <- strsplit(gsub("[^A-Za-z0-9+/=]", "", s), "", fixed = TRUE)[[1L]]
+    out <- raw(0L); i <- 1L
+    while (i + 3L <= length(ch)) {
+      v <- match(ch[i:(i + 3L)], tbl) - 1L; v[is.na(v)] <- 0L
+      b1 <- bitwOr(bitwShiftL(v[1L], 2L), bitwShiftR(v[2L], 4L))
+      b2 <- bitwOr(bitwShiftL(bitwAnd(v[2L], 15L), 4L), bitwShiftR(v[3L], 2L))
+      b3 <- bitwOr(bitwShiftL(bitwAnd(v[3L], 3L), 6L), v[4L])
+      if (ch[i + 2L] == "=") out <- c(out, as.raw(b1))
+      else if (ch[i + 3L] == "=") out <- c(out, as.raw(c(b1, b2)))
+      else out <- c(out, as.raw(c(b1, b2, b3)))
+      i <- i + 4L
+    }
+    rawToChar(out)
+  }
+  svg_txt <- b64_decode(b64_str)
+  expect_true(grepl("<rect ", svg_txt, fixed = TRUE))
+  expect_true(grepl("<polyline ", svg_txt, fixed = TRUE))
+  expect_true(grepl('stroke-dasharray="8,4"', svg_txt, fixed = TRUE))
+  expect_true(grepl(">Cumulative Probability</text>", svg_txt, fixed = TRUE))
+  expect_false(grepl('clip-path="url(#emfclip1)"[^>]*>Cumulative Probability</text>', svg_txt))
+})

@@ -390,6 +390,546 @@ emf_to_svg_data_uri <- function(raw_vec) {
     svg_elems[length(svg_elems) + 1L] <<- el_str
   }
 
+  # --- Inline [MS-EMFPLUS] decoder state & helpers ---
+  ep_dpi_x <- if (bnd_r > bnd_l && frm_r > frm_l) (bnd_r - bnd_l) / ((frm_r - frm_l) / 2540) else px_per_mm_x * 25.4
+  ep_dpi_y <- if (bnd_b > bnd_t && frm_b > frm_t) (bnd_b - bnd_t) / ((frm_b - frm_t) / 2540) else px_per_mm_y * 25.4
+  if (!is.finite(ep_dpi_x) || ep_dpi_x <= 0) ep_dpi_x <- 96
+  if (!is.finite(ep_dpi_y) || ep_dpi_y <= 0) ep_dpi_y <- 96
+
+  ep_objs <- list()
+  ep_cont <- list()
+  ep_xform <- c(1, 0, 0, 1, 0, 0)
+  ep_stack <- list()
+  ep_page_unit <- 2L # UnitPixel
+  ep_page_scale <- 1
+  ep_clip_id <- NULL
+
+  ep_unit_scale <- function(unit, is_y = FALSE) {
+    dpi <- if (is_y) ep_dpi_y else ep_dpi_x
+    switch(as.character(as.integer(unit)),
+      "0" = 1, "1" = 1, "2" = 1,
+      "3" = dpi / 72,
+      "4" = dpi,
+      "5" = dpi / 300,
+      "6" = dpi / 25.4,
+      1
+    )
+  }
+
+  ep_xform_pt <- function(lx, ly) {
+    xf <- ep_xform
+    wx <- xf[1L] * lx + xf[3L] * ly + xf[5L]
+    wy <- xf[2L] * lx + xf[4L] * ly + xf[6L]
+    dx <- wx * ep_unit_scale(ep_page_unit, FALSE) * ep_page_scale
+    dy <- wy * ep_unit_scale(ep_page_unit, TRUE) * ep_page_scale
+    track_pt(dx, dy)
+    c(dx, dy)
+  }
+
+  ep_xform_pts <- function(xs, ys) {
+    xf <- ep_xform
+    sx <- ep_unit_scale(ep_page_unit, FALSE) * ep_page_scale
+    sy <- ep_unit_scale(ep_page_unit, TRUE) * ep_page_scale
+    dx <- (xf[1L] * xs + xf[3L] * ys + xf[5L]) * sx
+    dy <- (xf[2L] * xs + xf[4L] * ys + xf[6L]) * sy
+    if (length(dx) > 0L) {
+      fin <- is.finite(dx) & is.finite(dy)
+      if (any(fin)) {
+        mnx <- min(dx[fin]); mxx <- max(dx[fin])
+        mny <- min(dy[fin]); mxy <- max(dy[fin])
+        if (mnx < min_x) min_x <<- mnx
+        if (mxx > max_x) max_x <<- mxx
+        if (mny < min_y) min_y <<- mny
+        if (mxy > max_y) max_y <<- mxy
+      }
+    }
+    list(x = dx, y = dy)
+  }
+
+  ep_argb <- function(argb_u32) {
+    a <- floor(argb_u32 / 16777216) %% 256
+    r <- floor(argb_u32 / 65536) %% 256
+    g <- floor(argb_u32 / 256) %% 256
+    b <- argb_u32 %% 256
+    list(
+      color = sprintf("#%02X%02X%02X", as.integer(r), as.integer(g), as.integer(b)),
+      opacity = a / 255
+    )
+  }
+
+  ep_mul_xform <- function(a, b) {
+    c(
+      a[1L] * b[1L] + a[2L] * b[3L],
+      a[1L] * b[2L] + a[2L] * b[4L],
+      a[3L] * b[1L] + a[4L] * b[3L],
+      a[3L] * b[2L] + a[4L] * b[4L],
+      a[5L] * b[1L] + a[6L] * b[3L] + b[5L],
+      a[5L] * b[2L] + a[6L] * b[4L] + b[6L]
+    )
+  }
+
+  ep_clip_attr <- function() {
+    if (!is.null(ep_clip_id)) paste0(' clip-path="url(#', ep_clip_id, ')"') else ""
+  }
+
+  ep_fill_attrs <- function(brush_id, flags) {
+    if (bitwAnd(as.integer(flags), 0x8000L) != 0L) {
+      col <- ep_argb(brush_id)
+    } else {
+      b <- ep_objs[[as.character(as.integer(brush_id))]]
+      if (is.null(b) || !identical(b$kind, "brush")) return('fill="none"')
+      col <- b
+    }
+    if (col$opacity <= 0) return('fill="none"')
+    op <- if (col$opacity < 0.995) paste0(' fill-opacity="', fmt_c(col$opacity), '"') else ""
+    paste0('fill="', col$color, '"', op)
+  }
+
+  ep_stroke_attrs <- function(pen_id) {
+    p <- ep_objs[[as.character(as.integer(pen_id))]]
+    if (is.null(p) || !identical(p$kind, "pen") || p$opacity <= 0) return('stroke="none"')
+    u_sc <- if (p$unit == 0L) {
+      abs(ep_xform[1L]) * ep_unit_scale(ep_page_unit, FALSE) * ep_page_scale
+    } else {
+      ep_unit_scale(p$unit, FALSE)
+    }
+    if (!is.finite(u_sc) || u_sc <= 0) u_sc <- 1
+    sw <- max(0.5, p$width * u_sc)
+    op <- if (p$opacity < 0.995) paste0(' stroke-opacity="', fmt_c(p$opacity), '"') else ""
+    dash <- ""
+    if (!is.null(p$custom_dashes) && length(p$custom_dashes) > 0L) {
+      dash <- paste0(' stroke-dasharray="', paste0(fmt_c(p$custom_dashes * sw), collapse = ","), '"')
+    } else if (!is.null(p$dash_style) && p$dash_style > 0L && p$dash_style <= 4L) {
+      dash <- switch(as.character(p$dash_style),
+        "1" = paste0(' stroke-dasharray="', fmt_c(3 * sw), ',', fmt_c(sw), '"'),
+        "2" = paste0(' stroke-dasharray="', fmt_c(sw), ',', fmt_c(sw), '"'),
+        "3" = paste0(' stroke-dasharray="', fmt_c(3 * sw), ',', fmt_c(sw), ',', fmt_c(sw), ',', fmt_c(sw), '"'),
+        "4" = paste0(' stroke-dasharray="', fmt_c(3 * sw), ',', fmt_c(sw), ',', fmt_c(sw), ',', fmt_c(sw), ',', fmt_c(sw), ',', fmt_c(sw), '"'),
+        ""
+      )
+    }
+    paste0('stroke="', p$color, '"', op, ' stroke-width="', fmt_c(sw), '" stroke-linecap="round" stroke-linejoin="round"', dash)
+  }
+
+  ep_read_rect <- function(buf, off0, compressed) {
+    if (compressed) {
+      if (off0 + 8L > length(buf)) return(NULL)
+      c(rd_i16(buf, off0), rd_i16(buf, off0 + 2L), rd_i16(buf, off0 + 4L), rd_i16(buf, off0 + 6L))
+    } else {
+      if (off0 + 16L > length(buf)) return(NULL)
+      c(rd_f32(buf, off0), rd_f32(buf, off0 + 4L), rd_f32(buf, off0 + 8L), rd_f32(buf, off0 + 12L))
+    }
+  }
+
+  ep_read_pts <- function(buf, off0, cnt, flags) {
+    if (cnt <= 0L) return(NULL)
+    compressed <- bitwAnd(as.integer(flags), 0x4000L) != 0L
+    if (compressed) {
+      if (off0 + cnt * 4L > length(buf)) return(NULL)
+      vals <- readBin(buf[(off0 + 1L):(off0 + cnt * 4L)], what = "integer", n = cnt * 2L, size = 2L, endian = "little", signed = TRUE)
+    } else {
+      if (off0 + cnt * 8L > length(buf)) return(NULL)
+      vals <- readBin(buf[(off0 + 1L):(off0 + cnt * 8L)], what = "numeric", n = cnt * 2L, size = 4L, endian = "little")
+    }
+    idx <- seq.int(1L, cnt * 2L, by = 2L)
+    ep_xform_pts(as.numeric(vals[idx]), as.numeric(vals[idx + 1L]))
+  }
+
+  ep_parse_brush <- function(buf, off0) {
+    if (off0 + 12L > length(buf)) return(list(kind = "brush", color = "none", opacity = 0))
+    btype <- rd_u32(buf, off0 + 4L)
+    if (btype == 0) { # SolidFill
+      c_info <- ep_argb(rd_u32(buf, off0 + 8L))
+      return(list(kind = "brush", color = c_info$color, opacity = c_info$opacity))
+    }
+    if (btype == 1 && off0 + 16L <= length(buf)) { # HatchFill
+      c_info <- ep_argb(rd_u32(buf, off0 + 12L))
+      return(list(kind = "brush", color = c_info$color, opacity = c_info$opacity))
+    }
+    if (btype %in% c(3, 4) && off0 + 36L <= length(buf)) { # Path/LinearGradient
+      c_info <- ep_argb(rd_u32(buf, off0 + 32L))
+      return(list(kind = "brush", color = c_info$color, opacity = c_info$opacity))
+    }
+    list(kind = "brush", color = "none", opacity = 0)
+  }
+
+  ep_parse_object <- function(obj_type, buf, flags) {
+    if (obj_type == 1L) return(ep_parse_brush(buf, 0L))
+    if (obj_type == 2L && length(buf) >= 24L) { # Pen
+      pflags <- rd_u32(buf, 8L)
+      punit <- rd_u32(buf, 12L)
+      pwidth <- rd_f32(buf, 16L)
+      off <- 20L
+      if ((pflags %% 2) >= 1) off <- off + 24L
+      if (bitwAnd(as.integer(pflags %% 65536), 0x0002L) != 0L) off <- off + 4L
+      if (bitwAnd(as.integer(pflags %% 65536), 0x0004L) != 0L) off <- off + 4L
+      if (bitwAnd(as.integer(pflags %% 65536), 0x0008L) != 0L) off <- off + 4L
+      if (bitwAnd(as.integer(pflags %% 65536), 0x0010L) != 0L) off <- off + 4L
+      dash_style <- 0L
+      if (bitwAnd(as.integer(pflags %% 65536), 0x0020L) != 0L) {
+        dash_style <- as.integer(rd_u32(buf, off))
+        off <- off + 4L
+      }
+      if (bitwAnd(as.integer(pflags %% 65536), 0x0040L) != 0L) off <- off + 4L
+      if (bitwAnd(as.integer(pflags %% 65536), 0x0080L) != 0L) off <- off + 4L
+      custom_dashes <- NULL
+      if (bitwAnd(as.integer(pflags %% 65536), 0x0100L) != 0L && off + 4L <= length(buf)) {
+        dcnt <- as.integer(rd_u32(buf, off))
+        off <- off + 4L
+        if (dcnt > 0L && off + dcnt * 4L <= length(buf)) {
+          custom_dashes <- readBin(buf[(off + 1L):(off + dcnt * 4L)], what = "numeric", n = dcnt, size = 4L, endian = "little")
+          off <- off + dcnt * 4L
+        }
+      }
+      if (bitwAnd(as.integer(pflags %% 65536), 0x0200L) != 0L) off <- off + 4L
+      if (bitwAnd(as.integer(pflags %% 65536), 0x0400L) != 0L && off + 4L <= length(buf)) {
+        ccnt <- as.integer(rd_u32(buf, off))
+        off <- off + 4L + max(0L, ccnt) * 4L
+      }
+      if (bitwAnd(as.integer(pflags %% 65536), 0x0800L) != 0L && off + 4L <= length(buf)) {
+        csz <- as.integer(rd_u32(buf, off))
+        off <- off + 4L + max(0L, csz)
+      }
+      if (bitwAnd(as.integer(pflags %% 65536), 0x1000L) != 0L && off + 4L <= length(buf)) {
+        csz <- as.integer(rd_u32(buf, off))
+        off <- off + 4L + max(0L, csz)
+      }
+      b_info <- ep_parse_brush(buf, off)
+      return(list(
+        kind = "pen",
+        unit = as.integer(punit),
+        width = pwidth,
+        color = b_info$color,
+        opacity = b_info$opacity,
+        dash_style = dash_style,
+        custom_dashes = custom_dashes
+      ))
+    }
+    if (obj_type == 3L && length(buf) >= 12L) { # Path
+      cnt <- as.integer(rd_u32(buf, 4L))
+      pflags <- rd_u16(buf, 8L)
+      pt_sz <- if (bitwAnd(pflags, 0x4000L) != 0L) 4L else 8L
+      pts_off <- 12L
+      types_off <- pts_off + cnt * pt_sz
+      if (cnt > 0L && types_off + cnt <= length(buf)) {
+        if (pt_sz == 4L) {
+          vals <- readBin(buf[(pts_off + 1L):(pts_off + cnt * 4L)], what = "integer", n = cnt * 2L, size = 2L, endian = "little", signed = TRUE)
+        } else {
+          vals <- readBin(buf[(pts_off + 1L):(pts_off + cnt * 8L)], what = "numeric", n = cnt * 2L, size = 4L, endian = "little")
+        }
+        idx <- seq.int(1L, cnt * 2L, by = 2L)
+        ptypes <- as.integer(buf[(types_off + 1L):(types_off + cnt)])
+        return(list(kind = "path", x = as.numeric(vals[idx]), y = as.numeric(vals[idx + 1L]), types = ptypes))
+      }
+    }
+    if (obj_type == 5L && length(buf) >= 28L) { # Image
+      itype_img <- rd_u32(buf, 4L)
+      if (itype_img == 1) { # Bitmap
+        bmp_type <- rd_u32(buf, 24L)
+        if (bmp_type == 2 && length(buf) > 28L) {
+          img_raw <- buf[29L:length(buf)]
+          mime <- NULL
+          if (length(img_raw) >= 4L && img_raw[1L] == as.raw(0x89) && img_raw[2L] == as.raw(0x50)) mime <- "image/png"
+          else if (length(img_raw) >= 3L && img_raw[1L] == as.raw(0xFF) && img_raw[2L] == as.raw(0xD8)) mime <- "image/jpeg"
+          else if (length(img_raw) >= 2L && img_raw[1L] == as.raw(0x42) && img_raw[2L] == as.raw(0x4D)) mime <- "image/bmp"
+          if (!is.null(mime)) {
+            return(list(kind = "image", data_uri = paste0("data:", mime, ";base64,", base64_encode_raw(img_raw))))
+          }
+        }
+      }
+    }
+    NULL
+  }
+
+  ep_path_to_d <- function(p_obj) {
+    if (is.null(p_obj) || length(p_obj$x) == 0L) return("")
+    pts <- ep_xform_pts(p_obj$x, p_obj$y)
+    xs <- pts$x; ys <- pts$y; tp <- p_obj$types
+    n <- length(xs)
+    cmds <- character(0L)
+    i <- 1L
+    while (i <= n) {
+      t_base <- bitwAnd(tp[i], 0x07L)
+      closed <- bitwAnd(tp[i], 0x80L) != 0L
+      if (t_base == 0L) {
+        cmds <- c(cmds, paste0("M ", fmt_c(xs[i]), " ", fmt_c(ys[i])))
+        if (closed) cmds <- c(cmds, "Z")
+        i <- i + 1L
+      } else if (t_base == 1L) {
+        cmds <- c(cmds, paste0("L ", fmt_c(xs[i]), " ", fmt_c(ys[i])))
+        if (closed) cmds <- c(cmds, "Z")
+        i <- i + 1L
+      } else if (t_base == 3L && i + 2L <= n) {
+        cmds <- c(cmds, paste0("C ", fmt_c(xs[i]), " ", fmt_c(ys[i]), " ",
+                               fmt_c(xs[i + 1L]), " ", fmt_c(ys[i + 1L]), " ",
+                               fmt_c(xs[i + 2L]), " ", fmt_c(ys[i + 2L])))
+        if (bitwAnd(tp[i + 2L], 0x80L) != 0L) cmds <- c(cmds, "Z")
+        i <- i + 3L
+      } else {
+        i <- i + 1L
+      }
+    }
+    paste(cmds, collapse = " ")
+  }
+
+  ep_process_record <- function(rtype, rflags, rdata) {
+    if (rtype == 16385L && length(rdata) >= 20L) { # Header
+      dx <- rd_f32(rdata, 12L); dy <- rd_f32(rdata, 16L)
+      if (is.finite(dx) && dx > 0) ep_dpi_x <<- dx
+      if (is.finite(dy) && dy > 0) ep_dpi_y <<- dy
+      return(invisible(NULL))
+    }
+    if (rtype == 16392L) { # Object
+      oid <- as.character(bitwAnd(rflags, 0xFFL))
+      is_cont <- bitwAnd(rflags, 0x8000L) != 0L
+      otype <- bitwShiftR(bitwAnd(rflags, 0x7F00L), 8L)
+      if (is_cont && length(rdata) >= 4L) {
+        tot <- rd_u32(rdata, 0L)
+        chunk <- if (length(rdata) > 4L) rdata[5L:length(rdata)] else raw(0L)
+        prev <- ep_cont[[oid]]
+        if (is.null(prev) || prev$type != otype || prev$total != tot) {
+          prev <- list(type = otype, total = tot, bytes = chunk)
+        } else {
+          prev$bytes <- c(prev$bytes, chunk)
+        }
+        if (length(prev$bytes) >= tot) {
+          ep_cont[[oid]] <<- NULL
+          obj <- ep_parse_object(otype, prev$bytes, rflags)
+          if (!is.null(obj)) ep_objs[[oid]] <<- obj
+        } else {
+          ep_cont[[oid]] <<- prev
+        }
+      } else {
+        ep_cont[[oid]] <<- NULL
+        obj <- ep_parse_object(otype, rdata, rflags)
+        if (!is.null(obj)) ep_objs[[oid]] <<- obj
+      }
+      return(invisible(NULL))
+    }
+    if (rtype == 16394L && length(rdata) >= 8L) { # FillRects
+      bid <- rd_u32(rdata, 0L)
+      cnt <- as.integer(rd_u32(rdata, 4L))
+      fa <- ep_fill_attrs(bid, rflags)
+      if (!identical(fa, 'fill="none"') && cnt > 0L) {
+        comp <- bitwAnd(rflags, 0x4000L) != 0L
+        rsz <- if (comp) 8L else 16L
+        off <- 8L
+        for (ri in seq_len(cnt)) {
+          rc <- ep_read_rect(rdata, off, comp); off <- off + rsz
+          if (is.null(rc)) break
+          p1 <- ep_xform_pt(rc[1L], rc[2L])
+          p2 <- ep_xform_pt(rc[1L] + rc[3L], rc[2L] + rc[4L])
+          x <- min(p1[1L], p2[1L]); y <- min(p1[2L], p2[2L])
+          w <- abs(p2[1L] - p1[1L]); h <- abs(p2[2L] - p1[2L])
+          emit_svg(paste0('<rect x="', fmt_c(x), '" y="', fmt_c(y), '" width="', fmt_c(w), '" height="', fmt_c(h), '" ', fa, ' stroke="none"', ep_clip_attr(), ' />'))
+        }
+      }
+      return(invisible(NULL))
+    }
+    if (rtype == 16395L && length(rdata) >= 4L) { # DrawRects
+      pid <- bitwAnd(rflags, 0xFFL)
+      cnt <- as.integer(rd_u32(rdata, 0L))
+      sa <- ep_stroke_attrs(pid)
+      if (!identical(sa, 'stroke="none"') && cnt > 0L) {
+        comp <- bitwAnd(rflags, 0x4000L) != 0L
+        rsz <- if (comp) 8L else 16L
+        off <- 4L
+        for (ri in seq_len(cnt)) {
+          rc <- ep_read_rect(rdata, off, comp); off <- off + rsz
+          if (is.null(rc)) break
+          p1 <- ep_xform_pt(rc[1L], rc[2L])
+          p2 <- ep_xform_pt(rc[1L] + rc[3L], rc[2L] + rc[4L])
+          x <- min(p1[1L], p2[1L]); y <- min(p1[2L], p2[2L])
+          w <- abs(p2[1L] - p1[1L]); h <- abs(p2[2L] - p1[2L])
+          emit_svg(paste0('<rect x="', fmt_c(x), '" y="', fmt_c(y), '" width="', fmt_c(w), '" height="', fmt_c(h), '" fill="none" ', sa, ep_clip_attr(), ' />'))
+        }
+      }
+      return(invisible(NULL))
+    }
+    if (rtype == 16396L && length(rdata) >= 8L) { # FillPolygon
+      bid <- rd_u32(rdata, 0L)
+      cnt <- as.integer(rd_u32(rdata, 4L))
+      fa <- ep_fill_attrs(bid, rflags)
+      pts <- ep_read_pts(rdata, 8L, cnt, rflags)
+      if (!is.null(pts) && !identical(fa, 'fill="none"')) {
+        p_str <- paste0(fmt_c(pts$x), ",", fmt_c(pts$y), collapse = " ")
+        emit_svg(paste0('<polygon points="', p_str, '" ', fa, ' stroke="none"', ep_clip_attr(), ' />'))
+      }
+      return(invisible(NULL))
+    }
+    if (rtype == 16397L && length(rdata) >= 4L) { # DrawLines
+      pid <- bitwAnd(rflags, 0xFFL)
+      cnt <- as.integer(rd_u32(rdata, 0L))
+      sa <- ep_stroke_attrs(pid)
+      pts <- ep_read_pts(rdata, 4L, cnt, rflags)
+      if (!is.null(pts) && !identical(sa, 'stroke="none"')) {
+        p_str <- paste0(fmt_c(pts$x), ",", fmt_c(pts$y), collapse = " ")
+        tag <- if (bitwAnd(rflags, 0x2000L) != 0L) "polygon" else "polyline"
+        emit_svg(paste0('<', tag, ' points="', p_str, '" fill="none" ', sa, ep_clip_attr(), ' />'))
+      }
+      return(invisible(NULL))
+    }
+    if (rtype == 16398L && length(rdata) >= 12L) { # FillEllipse
+      bid <- rd_u32(rdata, 0L)
+      rc <- ep_read_rect(rdata, 4L, bitwAnd(rflags, 0x4000L) != 0L)
+      fa <- ep_fill_attrs(bid, rflags)
+      if (!is.null(rc) && !identical(fa, 'fill="none"')) {
+        p1 <- ep_xform_pt(rc[1L], rc[2L])
+        p2 <- ep_xform_pt(rc[1L] + rc[3L], rc[2L] + rc[4L])
+        cx <- (p1[1L] + p2[1L]) / 2; cy <- (p1[2L] + p2[2L]) / 2
+        rx <- abs(p2[1L] - p1[1L]) / 2; ry <- abs(p2[2L] - p1[2L]) / 2
+        emit_svg(paste0('<ellipse cx="', fmt_c(cx), '" cy="', fmt_c(cy), '" rx="', fmt_c(rx), '" ry="', fmt_c(ry), '" ', fa, ' stroke="none"', ep_clip_attr(), ' />'))
+      }
+      return(invisible(NULL))
+    }
+    if (rtype == 16399L && length(rdata) >= 8L) { # DrawEllipse
+      pid <- bitwAnd(rflags, 0xFFL)
+      rc <- ep_read_rect(rdata, 0L, bitwAnd(rflags, 0x4000L) != 0L)
+      sa <- ep_stroke_attrs(pid)
+      if (!is.null(rc) && !identical(sa, 'stroke="none"')) {
+        p1 <- ep_xform_pt(rc[1L], rc[2L])
+        p2 <- ep_xform_pt(rc[1L] + rc[3L], rc[2L] + rc[4L])
+        cx <- (p1[1L] + p2[1L]) / 2; cy <- (p1[2L] + p2[2L]) / 2
+        rx <- abs(p2[1L] - p1[1L]) / 2; ry <- abs(p2[2L] - p1[2L]) / 2
+        emit_svg(paste0('<ellipse cx="', fmt_c(cx), '" cy="', fmt_c(cy), '" rx="', fmt_c(rx), '" ry="', fmt_c(ry), '" fill="none" ', sa, ep_clip_attr(), ' />'))
+      }
+      return(invisible(NULL))
+    }
+    if (rtype == 16404L && length(rdata) >= 4L) { # FillPath
+      path_id <- as.character(bitwAnd(rflags, 0xFFL))
+      bid <- rd_u32(rdata, 0L)
+      fa <- ep_fill_attrs(bid, rflags)
+      d <- ep_path_to_d(ep_objs[[path_id]])
+      if (nzchar(d) && !identical(fa, 'fill="none"')) {
+        emit_svg(paste0('<path d="', d, '" ', fa, ' stroke="none"', ep_clip_attr(), ' />'))
+      }
+      return(invisible(NULL))
+    }
+    if (rtype == 16405L && length(rdata) >= 4L) { # DrawPath
+      path_id <- as.character(bitwAnd(rflags, 0xFFL))
+      pid <- rd_u32(rdata, 0L)
+      sa <- ep_stroke_attrs(pid)
+      d <- ep_path_to_d(ep_objs[[path_id]])
+      if (nzchar(d) && !identical(sa, 'stroke="none"')) {
+        emit_svg(paste0('<path d="', d, '" fill="none" ', sa, ep_clip_attr(), ' />'))
+      }
+      return(invisible(NULL))
+    }
+    if (rtype == 16409L && length(rdata) >= 4L) { # DrawBeziers
+      pid <- bitwAnd(rflags, 0xFFL)
+      cnt <- as.integer(rd_u32(rdata, 0L))
+      sa <- ep_stroke_attrs(pid)
+      pts <- ep_read_pts(rdata, 4L, cnt, rflags)
+      if (!is.null(pts) && cnt >= 4L && !identical(sa, 'stroke="none"')) {
+        cmds <- paste0("M ", fmt_c(pts$x[1L]), " ", fmt_c(pts$y[1L]))
+        idx <- 2L
+        while (idx + 2L <= cnt) {
+          cmds <- c(cmds, paste0("C ", fmt_c(pts$x[idx]), " ", fmt_c(pts$y[idx]), " ",
+                                 fmt_c(pts$x[idx + 1L]), " ", fmt_c(pts$y[idx + 1L]), " ",
+                                 fmt_c(pts$x[idx + 2L]), " ", fmt_c(pts$y[idx + 2L])))
+          idx <- idx + 3L
+        }
+        emit_svg(paste0('<path d="', paste(cmds, collapse = " "), '" fill="none" ', sa, ep_clip_attr(), ' />'))
+      }
+      return(invisible(NULL))
+    }
+    if (rtype == 16410L && length(rdata) >= 32L) { # DrawImage
+      img_id <- as.character(bitwAnd(rflags, 0xFFL))
+      img_obj <- ep_objs[[img_id]]
+      rc <- ep_read_rect(rdata, 24L, bitwAnd(rflags, 0x4000L) != 0L)
+      if (!is.null(img_obj) && identical(img_obj$kind, "image") && !is.null(rc)) {
+        p1 <- ep_xform_pt(rc[1L], rc[2L])
+        p2 <- ep_xform_pt(rc[1L] + rc[3L], rc[2L] + rc[4L])
+        x <- min(p1[1L], p2[1L]); y <- min(p1[2L], p2[2L])
+        w <- abs(p2[1L] - p1[1L]); h <- abs(p2[2L] - p1[2L])
+        emit_svg(paste0('<image x="', fmt_c(x), '" y="', fmt_c(y), '" width="', fmt_c(w), '" height="', fmt_c(h),
+                        '" preserveAspectRatio="none" href="', img_obj$data_uri, '"', ep_clip_attr(), ' />'))
+      }
+      return(invisible(NULL))
+    }
+    if (rtype == 16417L && length(rdata) >= 4L) { # Save
+      sid <- as.character(rd_u32(rdata, 0L))
+      ep_stack[[sid]] <<- list(xform = ep_xform, page_unit = ep_page_unit, page_scale = ep_page_scale, clip_id = ep_clip_id)
+      return(invisible(NULL))
+    }
+    if (rtype == 16418L && length(rdata) >= 4L) { # Restore
+      sid <- as.character(rd_u32(rdata, 0L))
+      st <- ep_stack[[sid]]
+      if (!is.null(st)) {
+        ep_xform <<- st$xform; ep_page_unit <<- st$page_unit; ep_page_scale <<- st$page_scale; ep_clip_id <<- st$clip_id
+      }
+      return(invisible(NULL))
+    }
+    if (rtype == 16420L) { ep_xform <<- c(1, 0, 0, 1, 0, 0); return(invisible(NULL)) }
+    if (rtype == 16421L && length(rdata) >= 24L) { # SetWorldTransform
+      ep_xform <<- readBin(rdata[1L:24L], what = "numeric", n = 6L, size = 4L, endian = "little")
+      return(invisible(NULL))
+    }
+    if (rtype == 16422L && length(rdata) >= 24L) { # MultiplyWorldTransform
+      m <- readBin(rdata[1L:24L], what = "numeric", n = 6L, size = 4L, endian = "little")
+      if (bitwAnd(rflags, 0x2000L) != 0L) ep_xform <<- ep_mul_xform(ep_xform, m) else ep_xform <<- ep_mul_xform(m, ep_xform)
+      return(invisible(NULL))
+    }
+    if (rtype == 16423L && length(rdata) >= 8L) { # TranslateWorldTransform
+      m <- c(1, 0, 0, 1, rd_f32(rdata, 0L), rd_f32(rdata, 4L))
+      if (bitwAnd(rflags, 0x2000L) != 0L) ep_xform <<- ep_mul_xform(ep_xform, m) else ep_xform <<- ep_mul_xform(m, ep_xform)
+      return(invisible(NULL))
+    }
+    if (rtype == 16424L && length(rdata) >= 8L) { # ScaleWorldTransform
+      m <- c(rd_f32(rdata, 0L), 0, 0, rd_f32(rdata, 4L), 0, 0)
+      if (bitwAnd(rflags, 0x2000L) != 0L) ep_xform <<- ep_mul_xform(ep_xform, m) else ep_xform <<- ep_mul_xform(m, ep_xform)
+      return(invisible(NULL))
+    }
+    if (rtype == 16425L && length(rdata) >= 4L) { # RotateWorldTransform
+      rad <- rd_f32(rdata, 0L) * pi / 180
+      co <- cos(rad); si <- sin(rad)
+      m <- c(co, si, -si, co, 0, 0)
+      if (bitwAnd(rflags, 0x2000L) != 0L) ep_xform <<- ep_mul_xform(ep_xform, m) else ep_xform <<- ep_mul_xform(m, ep_xform)
+      return(invisible(NULL))
+    }
+    if (rtype == 16426L && length(rdata) >= 4L) { # SetPageTransform
+      ep_page_unit <<- bitwAnd(rflags, 0xFFL)
+      sc <- rd_f32(rdata, 0L)
+      if (is.finite(sc) && sc > 0) ep_page_scale <<- sc
+      return(invisible(NULL))
+    }
+    if (rtype == 16427L) { ep_clip_id <<- NULL; return(invisible(NULL)) }
+    if (rtype == 16428L && length(rdata) >= 16L) { # SetClipRect
+      cmode <- bitwShiftR(bitwAnd(rflags, 0x0F00L), 8L)
+      if (cmode == 0L || is.null(ep_clip_id)) { # Replace
+        rc <- ep_read_rect(rdata, 0L, FALSE)
+        p1 <- ep_xform_pt(rc[1L], rc[2L]); p2 <- ep_xform_pt(rc[1L] + rc[3L], rc[2L] + rc[4L])
+        x <- min(p1[1L], p2[1L]); y <- min(p1[2L], p2[2L])
+        w <- abs(p2[1L] - p1[1L]); h <- abs(p2[2L] - p1[2L])
+        if (bnd_r > bnd_l && bnd_b > bnd_t && x <= bnd_l + 1 && y <= bnd_t + 1 && x + w >= bnd_r - 1 && y + h >= bnd_b - 1) {
+          ep_clip_id <<- NULL
+        } else {
+          clip_counter <<- clip_counter + 1L
+          cid <- paste0("emfclip", clip_counter)
+          svg_defs <<- c(svg_defs, paste0('<clipPath id="', cid, '"><rect x="', fmt_c(x), '" y="', fmt_c(y),
+                                          '" width="', fmt_c(w), '" height="', fmt_c(h), '" /></clipPath>'))
+          ep_clip_id <<- cid
+        }
+      }
+      return(invisible(NULL))
+    }
+    if (rtype == 16429L) { # SetClipPath
+      cmode <- bitwShiftR(bitwAnd(rflags, 0x0F00L), 8L)
+      if (cmode == 0L || is.null(ep_clip_id)) {
+        pid <- as.character(bitwAnd(rflags, 0xFFL))
+        d <- ep_path_to_d(ep_objs[[pid]])
+        if (nzchar(d)) {
+          clip_counter <<- clip_counter + 1L
+          cid <- paste0("emfclip", clip_counter)
+          svg_defs <<- c(svg_defs, paste0('<clipPath id="', cid, '"><path d="', d, '" /></clipPath>'))
+          ep_clip_id <<- cid
+        }
+      }
+      return(invisible(NULL))
+    }
+    invisible(NULL)
+  }
+
   # Walk records sequentially
   pos <- hdr_size
   while (pos + 8 <= n_bytes) {
@@ -403,6 +943,21 @@ emf_to_svg_data_uri <- function(raw_vec) {
 
     if (itype == 70) { # EMR_COMMENT
       if (nsize > 16) comment_chunks[[length(comment_chunks) + 1L]] <- rec
+      if (nsize >= 28 && rd_u32(rec, 12L) == 726027589) { # "EMF+" (0x2B464D45)
+        ep_end <- min(nsize, 12L + rd_u32(rec, 8L))
+        ep_pos <- 16L
+        while (ep_pos + 12L <= ep_end) {
+          ep_type  <- rd_u16(rec, ep_pos)
+          ep_flags <- rd_u16(rec, ep_pos + 2L)
+          ep_size  <- rd_u32(rec, ep_pos + 4L)
+          ep_dsz   <- rd_u32(rec, ep_pos + 8L)
+          if (ep_size < 12 || ep_pos + ep_size > ep_end) break
+          d_len <- min(as.integer(ep_dsz), as.integer(ep_size - 12))
+          ep_data <- if (d_len > 0L) rec[(ep_pos + 13L):(ep_pos + 12L + d_len)] else raw(0L)
+          ep_process_record(ep_type, ep_flags, ep_data)
+          ep_pos <- ep_pos + ep_size
+        }
+      }
       next
     }
 
@@ -509,8 +1064,32 @@ emf_to_svg_data_uri <- function(raw_vec) {
       dc$clip_id <- cid
       next
     }
-    if (itype == 75) { # EMR_EXTSELECTCLIPRGN -> reset clip if mode==COPY and RGN empty
-      if (nsize >= 16 && rd_u32(rec, 8L) == 0 && rd_u32(rec, 12L) == 5) dc$clip_id <- NULL
+    if (itype == 75) { # EMR_EXTSELECTCLIPRGN -> reset or apply RGN_COPY clip
+      if (nsize >= 16) {
+        cb_rgn <- rd_u32(rec, 8L)
+        imode  <- rd_u32(rec, 12L)
+        if (imode == 5) { # RGN_COPY
+          if (cb_rgn == 0) {
+            dc$clip_id <- NULL
+          } else if (cb_rgn >= 48 && nsize >= 64) {
+            # RGNDATAHEADER(32 bytes) at +16; rcBound(16 bytes) at +32..+47
+            n_rects <- rd_u32(rec, 24L)
+            cl <- rd_i32(rec, 32L); ct <- rd_i32(rec, 36L)
+            cr <- rd_i32(rec, 40L); cb <- rd_i32(rec, 44L)
+            if (n_rects == 0) {
+              dc$clip_id <- NULL
+            } else if (bnd_r > bnd_l && bnd_b > bnd_t && cl <= bnd_l + 1 && ct <= bnd_t + 1 && cr >= bnd_r - 1 && cb >= bnd_b - 1) {
+              dc$clip_id <- NULL
+            } else {
+              clip_counter <- clip_counter + 1L
+              cid <- paste0("emfclip", clip_counter)
+              svg_defs <- c(svg_defs, paste0('<clipPath id="', cid, '"><rect x="', fmt_c(min(cl, cr)), '" y="', fmt_c(min(ct, cb)),
+                                             '" width="', fmt_c(abs(cr - cl)), '" height="', fmt_c(abs(cb - ct)), '" /></clipPath>'))
+              dc$clip_id <- cid
+            }
+          }
+        }
+      }
       next
     }
 
@@ -669,6 +1248,7 @@ emf_to_svg_data_uri <- function(raw_vec) {
       is16 <- itype >= 85
       base_t <- if (is16) itype - 83 else itype # 2=polybezier, 3=polygon, 4=polyline, 5=bezierto, 6=lineto
       cnt <- as.integer(rd_u32(rec, 24L))
+      prev_pt <- if (base_t %in% c(5, 6)) xform_pt(dc$cur_x, dc$cur_y) else NULL
       pts <- read_pts(rec, 28L, cnt, is16)
       if (!is.null(pts) && cnt >= 1L) {
         if (base_t %in% c(2, 5)) { # PolyBezier / PolyBezierTo
@@ -678,8 +1258,7 @@ emf_to_svg_data_uri <- function(raw_vec) {
             cmds <- c(cmds, paste0("M ", fmt_c(pts$x[1L]), " ", fmt_c(pts$y[1L])))
             idx <- 2L
           } else if (base_t == 5 && !in_path) {
-            p0 <- xform_pt(dc$cur_x, dc$cur_y)
-            cmds <- c(cmds, paste0("M ", fmt_c(p0[1L]), " ", fmt_c(p0[2L])))
+            cmds <- c(cmds, paste0("M ", fmt_c(prev_pt[1L]), " ", fmt_c(prev_pt[2L])))
           }
           while (idx + 2L <= cnt) {
             cmds <- c(cmds, paste0(
@@ -708,7 +1287,9 @@ emf_to_svg_data_uri <- function(raw_vec) {
               path_cmds <- c(path_cmds, paste0("L ", fmt_c(pts$x), " ", fmt_c(pts$y)))
             }
           } else {
-            p_str <- paste0(fmt_c(pts$x), ",", fmt_c(pts$y), collapse = " ")
+            xs <- if (base_t == 6 && !is.null(prev_pt)) c(prev_pt[1L], pts$x) else pts$x
+            ys <- if (base_t == 6 && !is.null(prev_pt)) c(prev_pt[2L], pts$y) else pts$y
+            p_str <- paste0(fmt_c(xs), ",", fmt_c(ys), collapse = " ")
             emit_svg(paste0('<polyline points="', p_str, '" fill="none" ', stroke_attrs(), clip_attr(), ' />'))
           }
         }
@@ -2120,14 +2701,9 @@ word2html_tab_layout_script <- function() {
       if (!isFinite(pageHPt) || pageHPt <= 0) continue;
       var pxPerPt = measurePxPerPt(curPage);
       var pageHPx = pageHPt * pxPerPt;
-      var hasImg = !!curPage.querySelector('img');
-      if (docFmt === 'rtf') {
-        if (curPage.scrollHeight <= pageHPx * (hasImg ? 2.0 : 1.5)) continue;
-      } else {
-        if (curPage.scrollHeight <= pageHPx + 24 * pxPerPt) continue;
-      }
+      if (curPage.scrollHeight <= pageHPx + 24 * pxPerPt) continue;
       var padTop = parseFloat(cs.paddingTop) || 0, padBot = parseFloat(cs.paddingBottom) || 0;
-      var maxBodyH = Math.max(120, pageHPx - padTop - padBot + 4);
+      var maxBodyH = Math.max(120, pageHPx - padTop - padBot + 12 * pxPerPt);
       var iter = 0;
       while (iter < 500) {
         iter++;
@@ -2140,7 +2716,7 @@ word2html_tab_layout_script <- function() {
         }
         if (overIdx === -1) break;
         var overEl = children[overIdx];
-        if (docFmt !== 'rtf' && overIdx > 0 && overEl.querySelector && overEl.querySelector('img') &&
+        if (overIdx > 0 && overEl.querySelector && overEl.querySelector('img') &&
             curPage.scrollHeight <= pageHPx * 1.45) break;
         var nextWrap = null;
         if (overEl.classList.contains('word2html-table-wrap')) {
