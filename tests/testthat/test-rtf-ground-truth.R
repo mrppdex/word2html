@@ -346,4 +346,21 @@ test_that("RTF preserves document-level \\landscape across \\sectd, implicit A4 
   expect_equal(res4$meta$images_count, 1L)
   expect_equal(res4$ast$images[[1L]]$width_pt, 15240 * 72 / 2540, tolerance = 0.2)
   expect_equal(res4$ast$images[[1L]]$height_pt, 10160 * 72 / 2540, tolerance = 0.2)
+
+  # 5. Continuous section breaks (\sect\sectd\sbknone) keep Title + Figure + Footnotes on Page 1
+  rtf5 <- paste0(
+    "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}\\landscape\\paperw11906\\paperh16838",
+    "\\pard TitleBar\\par",
+    "\\sect\\sectd\\sbknone\\pard{\\pict\\pngblip\\picwgoal1440\\pichgoal720 ", png_hex, "}\\par",
+    "\\sect\\sectd\\sbknone\\pard AbbreviationsFooter\\par",
+    "\\sect\\sectd\\sbkpage\\pard FinalNotesPage\\par}"
+  )
+  tf5 <- tempfile(fileext = ".rtf"); on.exit(unlink(tf5, force = TRUE), add = TRUE)
+  writeBin(charToRaw(enc2utf8(rtf5)), tf5)
+  res5 <- doc_to_html(tf5)
+  expect_equal(res5$meta$page_count, 2L)
+  expect_true(grepl("TitleBar", res5$ast$pages[[1L]]$blocks[[1L]]$text, fixed = TRUE))
+  expect_equal(res5$meta$images_count, 1L)
+  expect_true(grepl("AbbreviationsFooter", res5$ast$pages[[1L]]$blocks[[3L]]$text, fixed = TRUE))
+  expect_true(grepl("FinalNotesPage", res5$ast$pages[[2L]]$blocks[[1L]]$text, fixed = TRUE))
 })

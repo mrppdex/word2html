@@ -688,6 +688,7 @@ rtf_parse_pict <- function(grp, ctx, fallback_w_pt = NULL, fallback_h_pt = NULL)
       p <- ch$param
       if (w == "pngblip")  mime <- "image/png"
       if (w == "jpegblip") mime <- "image/jpeg"
+      if (w == "emfblip")  mime <- "image/emf"
       if (w == "dibitmap" || w == "wbitmap") mime <- "image/bmp"
       if (w == "picwgoal" && isTRUE(ch$has_param)) picwgoal <- p
       if (w == "pichgoal" && isTRUE(ch$has_param)) pichgoal <- p
@@ -712,7 +713,19 @@ rtf_parse_pict <- function(grp, ctx, fallback_w_pt = NULL, fallback_h_pt = NULL)
   if (anyNA(ints)) return(NULL)
   raw_vec <- as.raw(ints)
 
-  data_uri <- paste0("data:", mime, ";base64,", base64_encode_raw(raw_vec))
+  data_uri <- if (identical(mime, "image/emf")) {
+    svg_uri <- tryCatch(emf_to_svg_data_uri(raw_vec), error = function(e) NULL)
+    if (!is.null(svg_uri) && nzchar(svg_uri)) {
+      if (startsWith(svg_uri, "data:image/svg+xml")) mime <- "image/svg+xml"
+      else if (startsWith(svg_uri, "data:image/png")) mime <- "image/png"
+      else if (startsWith(svg_uri, "data:image/jpeg")) mime <- "image/jpeg"
+      svg_uri
+    } else {
+      paste0("data:", mime, ";base64,", base64_encode_raw(raw_vec))
+    }
+  } else {
+    paste0("data:", mime, ";base64,", base64_encode_raw(raw_vec))
+  }
 
   w_pt <- if (!is.null(picwgoal) && picwgoal > 0L) {
     (picwgoal / 20) * (scalex / 100)
@@ -2371,6 +2384,16 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
         }
         if (w == "pgwsxn" && hp && p > 0L)   { ctx$page$width_pt  <- p / 20; ctx$page$sxn_size_set <- TRUE; next }
         if (w == "pghsxn" && hp && p > 0L)   { ctx$page$height_pt <- p / 20; ctx$page$sxn_size_set <- TRUE; next }
+        if (w == "sbknone") {
+          nb <- length(state$blocks)
+          if (nb > 0L && identical(state$blocks[[nb]]$kind, "pagebreak") &&
+              identical(state$blocks[[nb]]$source, "sect") &&
+              length(state$cur_runs) == 0L && length(state$tbl_frames[[1L]]$rows) == 0L) {
+            state$blocks <- if (nb > 1L) state$blocks[seq_len(nb - 1L)] else list()
+            state$just_emitted_pagebreak <- FALSE
+          }
+          next
+        }
         if (w == "marglsxn" && hp && p >= 0L) { ctx$page$margin_left_pt   <- p / 20; next }
         if (w == "margrsxn" && hp && p >= 0L) { ctx$page$margin_right_pt  <- p / 20; next }
         if (w == "margtsxn" && hp && p >= 0L) { ctx$page$margin_top_pt    <- p / 20; next }
@@ -2455,8 +2478,9 @@ rtf_eval_group_stream <- function(root_grp, ctx, initial_cstate = NULL, eval_dep
           flush_paragraph(force = FALSE, cur_cs = cs)
           flush_tables_down_to(0L)
           state$blocks[[length(state$blocks) + 1L]] <- list(
-            kind = "pagebreak",
-            page = ctx$page
+            kind   = "pagebreak",
+            source = w,
+            page   = ctx$page
           )
           state$just_emitted_pagebreak <- TRUE
           next

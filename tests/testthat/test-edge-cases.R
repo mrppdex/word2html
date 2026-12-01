@@ -1088,3 +1088,141 @@ test_that("Figure-only DOCX, NULL fonts_used in widget, OLE <w:object>, and back
   expect_equal(res2$meta$images_count, 1L)
   expect_true(grepl("data:image/png;base64,", res2$html, fixed = TRUE))
 })
+
+test_that("EMF (\\emfblip and DOCX image/emf) converts natively to SVG/BMP data URIs in pure base R", {
+  i32 <- function(x) writeBin(as.integer(x), raw(), size = 4L, endian = "little")
+  i16 <- function(x) writeBin(as.integer(x), raw(), size = 2L, endian = "little")
+  u16 <- function(x) writeBin(as.integer(x), raw(), size = 2L, endian = "little")
+  pad4 <- function(r) {
+    rem <- length(r) %% 4L
+    if (rem == 0L) r else c(r, raw(4L - rem))
+  }
+  rec <- function(itype, payload) {
+    sz <- 8L + length(payload)
+    c(i32(itype), i32(sz), payload)
+  }
+
+  # 1. Build synthetic EMF with vector rect, polyline16, rotated Unicode text, and StretchDIBits bitmap
+  hdr_payload <- c(
+    i32(c(0L, 0L, 400L, 300L)),   # rclBounds
+    i32(c(0L, 0L, 10000L, 7500L)),# rclFrame
+    i32(1179469088L),             # " EMF"
+    i32(65536L),                  # nVersion
+    i32(0L), i32(0L), i32(1L),    # nBytes, nRecords, nHandles (placeholder, works cleanly)
+    i16(0L), i16(0L), i32(0L),    # sReserved, nDescription, offDescription
+    i32(0L),                      # nPalEntries
+    i32(c(1920L, 1080L)),         # szlDevice
+    i32(c(508L, 286L))            # szlMillimeters
+  )
+  # Create pen (ih=1, width=2, blue #0000FF = 0x00FF0000) & brush (ih=2, light gray #E0E0E0)
+  r_pen <- rec(38L, c(i32(1L), i32(0L), i32(2L), i32(0L), i32(0x00FF0000L)))
+  r_br  <- rec(39L, c(i32(2L), i32(0L), i32(0x00E0E0E0L), i32(0L)))
+  r_sel1 <- rec(37L, i32(1L))
+  r_sel2 <- rec(37L, i32(2L))
+  r_rect <- rec(43L, i32(c(20L, 20L, 380L, 280L)))
+  r_poly <- rec(87L, c(i32(c(30L, 100L, 350L, 250L)), i32(3L), i16(c(30L, 250L, 180L, 120L, 350L, 100L))))
+
+  # Font (ih=3): height=-14, escapement=900 (90 deg), bold=700, "Arial"
+  face_u16 <- c(utf8ToInt("Arial"), rep(0L, 32L - 5L))
+  r_fnt <- rec(82L, c(
+    i32(3L), i32(-14L), i32(0L), i32(900L), i32(900L), i32(700L),
+    as.raw(c(0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L)),
+    unlist(lapply(face_u16, u16), use.names = FALSE)
+  ))
+  r_sel3 <- rec(37L, i32(3L))
+  txt_codes <- utf8ToInt("Y-Axis")
+  txt_raw <- pad4(unlist(lapply(txt_codes, u16), use.names = FALSE))
+  # EMR_EXTTEXTOUTW (84): 76-byte header + string
+  r_txt <- rec(84L, c(
+    i32(c(0L, 0L, 400L, 300L)), # rclBounds
+    i32(1L),                    # iGraphicsMode
+    writeBin(1.0, raw(), size = 4L, endian = "little"),
+    writeBin(1.0, raw(), size = 4L, endian = "little"),
+    i32(c(15L, 150L)),          # ptlReference
+    i32(length(txt_codes)),     # nChars
+    i32(76L),                   # offString
+    i32(0L),                    # fOptions
+    i32(c(0L, 0L, 0L, 0L)),     # rcl
+    i32(0L),                    # offDx
+    txt_raw
+  ))
+
+  # EMR_STRETCHDIBITS (81) with a 2x2 24-bit DIB
+  bmi_raw <- c(i32(40L), i32(2L), i32(2L), i16(1L), i16(24L), i32(0L), i32(16L), i32(0L), i32(0L), i32(0L), i32(0L))
+  bits_raw <- as.raw(c(255,0,0, 0,255,0, 0,0, 0,0,255, 255,255,255, 0,0))
+  # 80-byte header -> offBmiSrc=80, offBitsSrc=80+40=120
+  r_dib <- rec(81L, c(
+    i32(c(0L, 0L, 100L, 100L)), # rclBounds
+    i32(c(50L, 50L)),           # xDest, yDest
+    i32(c(0L, 0L, 2L, 2L)),     # xSrc, ySrc, cxSrc, cySrc
+    i32(80L), i32(length(bmi_raw)),
+    i32(120L), i32(length(bits_raw)),
+    i32(0L),                    # iUsageSrc
+    i32(0x00CC0020L),           # SRCCOPY
+    i32(c(64L, 48L)),           # cxDest, cyDest
+    bmi_raw, bits_raw
+  ))
+  r_eof <- rec(14L, c(i32(0L), i32(0L), i32(20L)))
+
+  emf_raw <- c(rec(1L, hdr_payload), r_pen, r_br, r_sel1, r_sel2, r_rect, r_poly, r_fnt, r_sel3, r_txt, r_dib, r_eof)
+
+  # Test inside DOCX
+  extra_rels <- '  <Relationship Id="rIdEmf1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/fig1.emf"/>'
+  body_xml <- paste0(
+    '<w:p><w:r><w:drawing><wp:inline><wp:extent cx="3657600" cy="2743200"/><wp:docPr id="1" name="Fig1"/>',
+    '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">',
+    '<pic:pic><pic:blipFill><a:blip r:embed="rIdEmf1"/></pic:blipFill></pic:pic>',
+    '</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>'
+  )
+  docx_emf <- make_edge_docx(body_xml, extra_rels = extra_rels, media = list("fig1.emf" = emf_raw))
+  on.exit(unlink(docx_emf, force = TRUE), add = TRUE)
+
+  res_d <- doc_to_html(docx_emf)
+  expect_equal(res_d$meta$images_count, 1L)
+  expect_false(grepl("data:image/emf", res_d$html, fixed = TRUE))
+  expect_true(grepl("data:image/svg+xml;base64,", res_d$html, fixed = TRUE))
+
+  # Decode SVG base64 payload and verify vector + rotated text + embedded DIB bitmap
+  b64_m <- regmatches(res_d$html, regexpr("data:image/svg\\+xml;base64,([A-Za-z0-9+/=]+)", res_d$html, perl = TRUE))
+  b64_str <- sub("^data:image/svg\\+xml;base64,", "", b64_m)
+  b64_decode <- function(s) {
+    alph <- c(LETTERS, letters, as.character(0:9), "+", "/")
+    chars <- strsplit(gsub("=+$", "", s), "")[[1L]]
+    vals <- match(chars, alph) - 1L
+    out <- raw(0L)
+    i <- 1L
+    while (i + 1L <= length(vals)) {
+      v1 <- vals[i]; v2 <- vals[i + 1L]
+      out <- c(out, as.raw(bitwOr(bitwShiftL(v1, 2L), bitwShiftR(v2, 4L))))
+      if (i + 2L <= length(vals)) {
+        v3 <- vals[i + 2L]
+        out <- c(out, as.raw(bitwOr(bitwShiftL(bitwAnd(v2, 15L), 4L), bitwShiftR(v3, 2L))))
+        if (i + 3L <= length(vals)) {
+          v4 <- vals[i + 3L]
+          out <- c(out, as.raw(bitwOr(bitwShiftL(bitwAnd(v3, 3L), 6L), v4)))
+        }
+      }
+      i <- i + 4L
+    }
+    rawToChar(out)
+  }
+  svg_txt <- b64_decode(b64_str)
+  expect_true(grepl("<svg ", svg_txt, fixed = TRUE))
+  expect_true(grepl("<rect ", svg_txt, fixed = TRUE))
+  expect_true(grepl("<polyline ", svg_txt, fixed = TRUE))
+  expect_true(grepl('transform="rotate(-90 ', svg_txt, fixed = TRUE))
+  expect_true(grepl(">Y-Axis</text>", svg_txt, fixed = TRUE))
+  expect_true(grepl("data:image/bmp;base64,", svg_txt, fixed = TRUE))
+
+  # Test inside RTF (\emfblip)
+  emf_hex <- paste0(as.character(emf_raw), collapse = "")
+  rtf_emf <- paste0(
+    "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}",
+    "\\pard{\\pict\\emfblip\\picwgoal5760\\pichgoal4320 ", emf_hex, "}\\par}"
+  )
+  tf_rtf <- tempfile(fileext = ".rtf"); on.exit(unlink(tf_rtf, force = TRUE), add = TRUE)
+  writeBin(charToRaw(enc2utf8(rtf_emf)), tf_rtf)
+  res_r <- doc_to_html(tf_rtf)
+  expect_equal(res_r$meta$images_count, 1L)
+  expect_true(grepl("data:image/svg+xml;base64,", res_r$html, fixed = TRUE))
+})
